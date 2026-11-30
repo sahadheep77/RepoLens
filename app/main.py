@@ -47,6 +47,16 @@ def health():
 @app.post("/analyze", response_model=AnalyzeResponse, tags=["analysis"], status_code=202)
 def analyze(request: AnalyzeRequest, background_tasks: BackgroundTasks):
     try:
+        existing = repo_analyzer.get_repo_status(url=request.url)
+        if existing and existing["status"] in repo_analyzer.ACTIVE_STATUSES:
+            return AnalyzeResponse(
+                repo_id=existing["id"],
+                url=existing["url"],
+                status=existing["status"],
+                files_processed=existing["files_processed"],
+                message=f"Analysis already in progress ({existing['status']} - {existing['progress']}%). Monitor GET /repos/{existing['id']}/status for live progress.",
+            )
+
         repo_id = repo_analyzer.prepare_repo(request.url)
         if request.sync:
             result = repo_analyzer.analyze_repo(request.url, repo_id=repo_id)
@@ -58,7 +68,7 @@ def analyze(request: AnalyzeRequest, background_tasks: BackgroundTasks):
             url=request.url,
             status="PENDING",
             files_processed=0,
-            message="Analysis started in background. Monitor GET /repos/{repo_id}/status for live progress."
+            message=f"Analysis started in background. Monitor GET /repos/{repo_id}/status for live progress."
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -68,28 +78,19 @@ def analyze(request: AnalyzeRequest, background_tasks: BackgroundTasks):
 
 @app.get("/repos/{repo_id}/status", response_model=RepoStatusResponse, tags=["analysis"])
 def repo_status(repo_id: int):
-    conn = database.get_connection()
-    try:
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT id, url, status, progress, files_processed, error_message FROM repos WHERE id = ?",
-            (repo_id,)
-        )
-        row = cursor.fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail=f"Repo {repo_id} not found.")
+    row = repo_analyzer.get_repo_status(repo_id=repo_id)
+    if not row:
+        raise HTTPException(status_code=404, detail=f"Repo {repo_id} not found.")
 
-        return RepoStatusResponse(
-            repo_id=row["id"],
-            url=row["url"],
-            status=row["status"],
-            progress=row["progress"],
-            files_processed=row["files_processed"],
-            error_message=row["error_message"],
-            message=f"Current status: {row['status']} ({row['progress']}%)",
-        )
-    finally:
-        conn.close()
+    return RepoStatusResponse(
+        repo_id=row["id"],
+        url=row["url"],
+        status=row["status"],
+        progress=row["progress"],
+        files_processed=row["files_processed"],
+        error_message=row["error_message"],
+        message=f"Current status: {row['status']} ({row['progress']}%)",
+    )
 
 
 @app.get("/repos/{repo_id}/dump", response_model=RepoDumpResponse, tags=["export"])

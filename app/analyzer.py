@@ -6,6 +6,8 @@ from app.parser import parse_file
 from app.graph import build_graph, rank_files
 from app.utils import clone_repo, walk_source_files, hash_file
 
+ACTIVE_STATUSES = {"PENDING", "CLONING", "PARSING", "INDEXING"}
+
 
 def validate_github_url(url: str) -> str:
     url = url.strip().rstrip("/")
@@ -53,6 +55,28 @@ def set_repo_status(repo_id: int, status: str, progress: int = 0, error_message:
             (status, progress, error_message, files_processed, repo_id),
         )
         conn.commit()
+    finally:
+        conn.close()
+
+
+def get_repo_status(repo_id: int | None = None, url: str | None = None) -> dict | None:
+    if repo_id is None and url is None:
+        raise ValueError("Either repo_id or url must be provided.")
+
+    if repo_id is not None:
+        column, value = "id", repo_id
+    else:
+        column, value = "url", validate_github_url(url)
+
+    conn = database.get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            f"SELECT id, url, status, progress, files_processed, error_message FROM repos WHERE {column} = ?",
+            (value,),
+        )
+        row = cursor.fetchone()
+        return dict(row) if row else None
     finally:
         conn.close()
 

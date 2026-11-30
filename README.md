@@ -243,7 +243,8 @@ Response (HTTP 200 OK):
     │   ├── test_graph.py    Graph edge resolution, cycle safety, and PageRank tests
     │   ├── test_embedder.py Vector serialization, cosine math, and model inference tests
     │   ├── test_rerun.py    SHA-256 determinism, skip directories, and incremental logic
-    │   └── test_errors.py   URL validation, empty directories, and binary hash edge cases
+    │   ├── test_errors.py   URL validation, empty directories, and binary hash edge cases
+    │   └── test_status.py   Status lookup, progress polling, and active-job guard tests
     ├── Dockerfile
     ├── docker-compose.yml
     ├── pytest.ini
