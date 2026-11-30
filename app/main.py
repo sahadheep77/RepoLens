@@ -1,9 +1,6 @@
 import json
-from pathlib import Path
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
 
 from app import database
 from app import analyzer as repo_analyzer
@@ -18,11 +15,9 @@ from app.models import (
     CallEdgeModel, RepoDumpResponse,
 )
 
-STATIC_DIR = Path(__file__).parent.parent / "static"
-
 app = FastAPI(
     title="RepoLens",
-    description="A code analysis engine: give it a GitHub repo, explore its structure.",
+    description="Static code analysis, AST dependency graph, and local semantic search engine.",
     version="1.0.0",
 )
 
@@ -33,20 +28,14 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-if STATIC_DIR.exists():
-    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-
 
 @app.on_event("startup")
 def startup():
     database.init_db()
 
 
-@app.get("/", tags=["ui"])
+@app.get("/", tags=["health"])
 def root():
-    index_file = STATIC_DIR / "index.html"
-    if index_file.exists():
-        return FileResponse(index_file)
     return {"status": "ok", "message": "RepoLens is running. POST /analyze to start."}
 
 

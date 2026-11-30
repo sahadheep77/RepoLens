@@ -9,6 +9,9 @@ __pycache__/
 .git/
 repos/
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 .DS_Store
 Thumbs.db
 
