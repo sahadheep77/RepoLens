@@ -11,6 +11,9 @@ env/
 
 # SQLite database (generated at runtime)
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 
 # Cloned repos (stored temporarily)
 repos/

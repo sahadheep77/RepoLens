@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 from app import database, embedder
@@ -5,41 +6,115 @@ from app.parser import parse_file
 from app.graph import build_graph, rank_files
 from app.utils import clone_repo, walk_source_files, hash_file
 
+ACTIVE_STATUSES = {"PENDING", "CLONING", "PARSING", "INDEXING"}
 
-def analyze_repo(url: str) -> dict:
+
+def validate_github_url(url: str) -> str:
     url = url.strip().rstrip("/")
     if not url.startswith("https://github.com/"):
         raise ValueError("Only public GitHub URLs are supported (https://github.com/…)")
-
     parts = url.replace("https://github.com/", "").split("/")
     if len(parts) < 2 or not parts[0] or not parts[1]:
         raise ValueError("URL must be in the form https://github.com/owner/repo")
+    return url
 
-    clone_path = clone_repo(url)
+
+def prepare_repo(url: str) -> int:
+    clean_url = validate_github_url(url)
+    clean_name = clean_url.rstrip("/").replace("https://github.com/", "").replace("/", "__")
+    clone_path = Path(__file__).parent.parent / "repos" / clean_name
 
     conn = database.get_connection()
     try:
         cursor = conn.cursor()
         cursor.execute(
-            "INSERT OR IGNORE INTO repos (url, clone_path) VALUES (?, ?)",
-            (url, str(clone_path)),
-        )
-        cursor.execute(
-            "UPDATE repos SET updated_at = datetime('now') WHERE url = ?", (url,)
+            """INSERT INTO repos (url, clone_path, status, progress, error_message, updated_at)
+               VALUES (?, ?, 'PENDING', 0, NULL, datetime('now'))
+               ON CONFLICT(url) DO UPDATE SET
+                   status = 'PENDING',
+                   progress = 0,
+                   error_message = NULL,
+                   updated_at = datetime('now')""",
+            (clean_url, str(clone_path)),
         )
         conn.commit()
-        cursor.execute("SELECT id FROM repos WHERE url = ?", (url,))
-        repo_id = cursor.fetchone()["id"]
+        cursor.execute("SELECT id FROM repos WHERE url = ?", (clean_url,))
+        return cursor.fetchone()["id"]
+    finally:
+        conn.close()
 
+
+def set_repo_status(repo_id: int, status: str, progress: int = 0, error_message: str | None = None, files_processed: int = 0):
+    conn = database.get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """UPDATE repos
+               SET status = ?, progress = ?, error_message = ?, files_processed = ?, updated_at = datetime('now')
+               WHERE id = ?""",
+            (status, progress, error_message, files_processed, repo_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_repo_status(repo_id: int | None = None, url: str | None = None) -> dict | None:
+    if repo_id is None and url is None:
+        raise ValueError("Either repo_id or url must be provided.")
+
+    if repo_id is not None:
+        column, value = "id", repo_id
+    else:
+        column, value = "url", validate_github_url(url)
+
+    conn = database.get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            f"SELECT id, url, status, progress, files_processed, error_message FROM repos WHERE {column} = ?",
+            (value,),
+        )
+        row = cursor.fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def analyze_repo(url: str, repo_id: int | None = None) -> dict:
+    clean_url = validate_github_url(url)
+
+    if repo_id is None:
+        repo_id = prepare_repo(clean_url)
+
+    conn = database.get_connection()
+    try:
+        set_repo_status(repo_id, "CLONING", progress=15)
+        clone_path = clone_repo(clean_url)
+
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE repos SET clone_path = ?, updated_at = datetime('now') WHERE id = ?",
+            (str(clone_path), repo_id),
+        )
+        conn.commit()
+
+        set_repo_status(repo_id, "PARSING", progress=35)
         source_files = walk_source_files(clone_path)
         if not source_files:
-            raise ValueError("No Python or JavaScript files found in this repo.")
+            raise ValueError("No supported source files (Python, JavaScript, Java) found in this repo.")
+
+        cursor.execute("DELETE FROM call_edges WHERE repo_id = ?", (repo_id,))
+        conn.commit()
 
         processed = 0
         skipped = 0
         all_file_imports: list[tuple[str, list[str]]] = []
+        collected_call_edges: list[tuple[str, str]] = []
 
-        for file_path, language in source_files:
+        total_source_count = len(source_files)
+
+        for idx, (file_path, language) in enumerate(source_files):
             rel_path = str(file_path.relative_to(clone_path))
             new_hash = hash_file(file_path)
 
@@ -82,11 +157,18 @@ def analyze_repo(url: str) -> dict:
                 file_id = cursor.lastrowid
 
             for sym in analysis.symbols:
+                fields_str = json.dumps(sym.fields) if sym.fields else None
+                calls_str = json.dumps(sym.calls) if sym.calls else None
+
                 cursor.execute(
-                    """INSERT INTO symbols (file_id, kind, name, start_line, end_line, source)
-                       VALUES (?, ?, ?, ?, ?, ?)""",
-                    (file_id, sym.kind, sym.name, sym.start_line, sym.end_line, sym.source),
+                    """INSERT INTO symbols (file_id, kind, name, start_line, end_line, source, symbol_id, enclosing_class, signature, fields_json, calls_json)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (file_id, sym.kind, sym.name, sym.start_line, sym.end_line, sym.source, sym.id, sym.enclosing_class, sym.signature, fields_str, calls_str),
                 )
+
+                if sym.id and sym.calls:
+                    for callee in sym.calls:
+                        collected_call_edges.append((sym.id, callee))
 
             for imp in analysis.imports:
                 cursor.execute(
@@ -96,14 +178,24 @@ def analyze_repo(url: str) -> dict:
 
             all_file_imports.append((rel_path, analysis.imports))
             processed += 1
+
+            if idx % 10 == 0:
+                cur_progress = 35 + int((idx / max(1, total_source_count)) * 35)
+                set_repo_status(repo_id, "PARSING", progress=cur_progress, files_processed=processed + skipped)
+
             conn.commit()
 
-        print(f"[ANALYZE] {processed} files processed, {skipped} unchanged (skipped)")
+        if collected_call_edges:
+            cursor.executemany(
+                "INSERT INTO call_edges (repo_id, caller, callee) VALUES (?, ?, ?)",
+                [(repo_id, c[0], c[1]) for c in collected_call_edges],
+            )
+            conn.commit()
+
+        set_repo_status(repo_id, "INDEXING", progress=75, files_processed=processed + skipped)
 
         if not all_file_imports:
-            cursor.execute(
-                "SELECT path FROM files WHERE repo_id = ?", (repo_id,)
-            )
+            cursor.execute("SELECT path FROM files WHERE repo_id = ?", (repo_id,))
             all_paths = [r["path"] for r in cursor.fetchall()]
             all_file_imports = []
             for p in all_paths:
@@ -114,15 +206,22 @@ def analyze_repo(url: str) -> dict:
                 imps = [r["to_module"] for r in cursor.fetchall()]
                 all_file_imports.append((p, imps))
 
+        set_repo_status(repo_id, "INDEXING", progress=85, files_processed=processed + skipped)
         embedder.embed_symbols(conn, repo_id)
 
         total_files = processed + skipped
+        msg = f"Done. {processed} files parsed, {skipped} unchanged (skipped)."
+        set_repo_status(repo_id, "READY", progress=100, files_processed=total_files)
+
         return {
             "repo_id": repo_id,
-            "url": url,
+            "url": clean_url,
+            "status": "READY",
             "files_processed": total_files,
-            "message": f"Done. {processed} files parsed, {skipped} unchanged (skipped).",
+            "message": msg,
         }
-
+    except Exception as e:
+        set_repo_status(repo_id, "FAILED", progress=0, error_message=str(e))
+        raise
     finally:
         conn.close()
