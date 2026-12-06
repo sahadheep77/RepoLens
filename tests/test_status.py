@@ -98,3 +98,77 @@ class TestStatusAndDuplicateAnalyzeApi:
         assert body["repo_id"] == repo_id
         assert body["status"] == "PENDING"
         assert len(calls) == 1
+
+
+class TestStructureAndDumpApi:
+
+    def test_structure_and_dump_return_404_when_missing(self, isolated_db):
+        client = TestClient(app)
+        assert client.get("/repos/999/structure").status_code == 404
+        assert client.get("/repos/999/dump").status_code == 404
+
+    def test_structure_and_dump_return_files_symbols_and_calls(self, isolated_db):
+        repo_id = analyzer.prepare_repo("https://github.com/org/order-service")
+        conn = database.get_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "INSERT INTO files (repo_id, path, language, file_hash) VALUES (?, ?, ?, ?)",
+                (repo_id, "src/OrderService.java", "java", "abc123"),
+            )
+            file_id = cursor.lastrowid
+            cursor.execute(
+                """INSERT INTO symbols (file_id, kind, name, start_line, end_line, source, symbol_id, enclosing_class, signature, fields_json, calls_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    file_id,
+                    "method",
+                    "processOrder",
+                    10,
+                    25,
+                    "public void processOrder(Long id) {}",
+                    "com.example.OrderService#processOrder(Long)",
+                    "com.example.OrderService",
+                    "public void processOrder(Long id)",
+                    '["private final OrderRepo repo;"]',
+                    '["com.example.OrderRepo#findById"]',
+                ),
+            )
+            cursor.execute(
+                "INSERT INTO imports (repo_id, from_file, to_module) VALUES (?, ?, ?)",
+                (repo_id, "src/OrderService.java", "com.example.OrderRepo"),
+            )
+            cursor.execute(
+                "INSERT INTO call_edges (repo_id, caller, callee) VALUES (?, ?, ?)",
+                (repo_id, "com.example.OrderService#processOrder(Long)", "com.example.OrderRepo#findById"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        client = TestClient(app)
+
+        struct_res = client.get(f"/repos/{repo_id}/structure")
+        assert struct_res.status_code == 200
+        struct_body = struct_res.json()
+        assert struct_body["repo_id"] == repo_id
+        assert len(struct_body["files"]) == 1
+        f = struct_body["files"][0]
+        assert f["path"] == "src/OrderService.java"
+        assert f["imports"] == ["com.example.OrderRepo"]
+        assert f["symbols"][0]["id"] == "com.example.OrderService#processOrder(Long)"
+        assert f["symbols"][0]["fields"] == ["private final OrderRepo repo;"]
+        assert f["symbols"][0]["calls"] == ["com.example.OrderRepo#findById"]
+
+        dump_res = client.get(f"/repos/{repo_id}/dump")
+        assert dump_res.status_code == 200
+        dump_body = dump_res.json()
+        assert dump_body["repo_id"] == repo_id
+        assert "order-service" in dump_body["repo_root"]
+        assert dump_body["files"] == struct_body["files"]
+        assert dump_body["call_graph"] == [
+            {
+                "caller": "com.example.OrderService#processOrder(Long)",
+                "callee": "com.example.OrderRepo#findById",
+            }
+        ]

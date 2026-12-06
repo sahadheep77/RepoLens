@@ -1,4 +1,3 @@
-import json
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -8,11 +7,11 @@ from app import embedder
 from app.graph import build_graph, rank_files, get_graph_data
 from app.models import (
     AnalyzeRequest, AnalyzeResponse,
-    StructureResponse, FileInfo, SymbolInfo,
+    StructureResponse,
     ImportantFilesResponse, ImportantFile,
     SearchRequest, SearchResponse, SearchResult,
     GraphResponse, RepoStatusResponse,
-    CallEdgeModel, RepoDumpResponse,
+    RepoDumpResponse,
 )
 
 app = FastAPI(
@@ -42,6 +41,10 @@ def root():
 @app.get("/health", tags=["health"])
 def health():
     return {"status": "ok", "message": "RepoLens is running."}
+
+
+
+
 
 
 @app.post("/analyze", response_model=AnalyzeResponse, tags=["analysis"], status_code=202)
@@ -76,6 +79,9 @@ def analyze(request: AnalyzeRequest, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=500, detail=f"Analysis failed: {e}")
 
 
+
+
+
 @app.get("/repos/{repo_id}/status", response_model=RepoStatusResponse, tags=["analysis"])
 def repo_status(repo_id: int):
     row = repo_analyzer.get_repo_status(repo_id=repo_id)
@@ -95,88 +101,19 @@ def repo_status(repo_id: int):
 
 @app.get("/repos/{repo_id}/dump", response_model=RepoDumpResponse, tags=["export"])
 def repo_dump(repo_id: int):
-    conn = database.get_connection()
-    try:
-        cursor = conn.cursor()
-        cursor.execute("SELECT id, clone_path FROM repos WHERE id = ?", (repo_id,))
-        repo_row = cursor.fetchone()
-        if not repo_row:
-            raise HTTPException(status_code=404, detail=f"Repo {repo_id} not found.")
 
-        struct = structure(repo_id)
-
-        cursor.execute("SELECT caller, callee FROM call_edges WHERE repo_id = ?", (repo_id,))
-        calls = [CallEdgeModel(caller=r["caller"], callee=r["callee"]) for r in cursor.fetchall()]
-
-        return RepoDumpResponse(
-            repo_id=repo_id,
-            repo_root=repo_row["clone_path"],
-            files=struct.files,
-            call_graph=calls,
-        )
-    finally:
-        conn.close()
+    dump = repo_analyzer.get_repo_dump(repo_id)
+    if not dump:
+        raise HTTPException(status_code=404, detail=f"Repo {repo_id} not found.")
+    return RepoDumpResponse(**dump)
 
 
 @app.get("/repos/{repo_id}/structure", response_model=StructureResponse, tags=["analysis"])
 def structure(repo_id: int):
-    conn = database.get_connection()
-    try:
-        cursor = conn.cursor()
-
-        cursor.execute("SELECT id FROM repos WHERE id = ?", (repo_id,))
-        if not cursor.fetchone():
-            raise HTTPException(status_code=404, detail=f"Repo {repo_id} not found.")
-
-        cursor.execute(
-            "SELECT id, path, language FROM files WHERE repo_id = ?", (repo_id,)
-        )
-        files_rows = cursor.fetchall()
-
-        result_files = []
-        for file_row in files_rows:
-            file_id = file_row["id"]
-
-            cursor.execute(
-                """SELECT kind, name, start_line, end_line, symbol_id, enclosing_class, signature, fields_json, calls_json
-                   FROM symbols WHERE file_id = ?""",
-                (file_id,),
-            )
-            raw_symbols = cursor.fetchall()
-            symbols = []
-            for r in raw_symbols:
-                keys = r.keys()
-                f_list = json.loads(r["fields_json"]) if "fields_json" in keys and r["fields_json"] else []
-                c_list = json.loads(r["calls_json"]) if "calls_json" in keys and r["calls_json"] else []
-                symbols.append(SymbolInfo(
-                    kind=r["kind"],
-                    name=r["name"],
-                    start_line=r["start_line"],
-                    end_line=r["end_line"],
-                    id=r["symbol_id"] if "symbol_id" in keys else None,
-                    enclosing_class=r["enclosing_class"] if "enclosing_class" in keys else None,
-                    signature=r["signature"] if "signature" in keys else None,
-                    fields=f_list,
-                    calls=c_list,
-                ))
-
-            cursor.execute(
-                "SELECT to_module FROM imports WHERE repo_id = ? AND from_file = ?",
-                (repo_id, file_row["path"]),
-            )
-            imports = [r["to_module"] for r in cursor.fetchall()]
-
-            result_files.append(FileInfo(
-                path=file_row["path"],
-                language=file_row["language"],
-                symbols=symbols,
-                imports=imports,
-            ))
-
-        return StructureResponse(repo_id=repo_id, files=result_files)
-
-    finally:
-        conn.close()
+    struct = repo_analyzer.get_repo_structure(repo_id)
+    if not struct:
+        raise HTTPException(status_code=404, detail=f"Repo {repo_id} not found.")
+    return StructureResponse(**struct)
 
 
 @app.get("/repos/{repo_id}/important", response_model=ImportantFilesResponse, tags=["analysis"])

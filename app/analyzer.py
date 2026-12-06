@@ -81,9 +81,99 @@ def get_repo_status(repo_id: int | None = None, url: str | None = None) -> dict 
         conn.close()
 
 
+def _query_repo_files(cursor, repo_id: int) -> list[dict]:
+    cursor.execute(
+        "SELECT id, path, language FROM files WHERE repo_id = ?",
+        (repo_id,),
+    )
+    files_rows = cursor.fetchall()
+
+    cursor.execute(
+        """SELECT s.file_id, s.kind, s.name, s.start_line, s.end_line,
+                  s.symbol_id, s.enclosing_class, s.signature, s.fields_json, s.calls_json
+           FROM symbols s
+           JOIN files f ON f.id = s.file_id
+           WHERE f.repo_id = ?""",
+        (repo_id,),
+    )
+    symbols_by_file: dict[int, list[dict]] = {}
+    for r in cursor.fetchall():
+        keys = r.keys()
+        fields_list = json.loads(r["fields_json"]) if "fields_json" in keys and r["fields_json"] else []
+        calls_list = json.loads(r["calls_json"]) if "calls_json" in keys and r["calls_json"] else []
+        symbols_by_file.setdefault(r["file_id"], []).append({
+            "kind": r["kind"],
+            "name": r["name"],
+            "start_line": r["start_line"],
+            "end_line": r["end_line"],
+            "id": r["symbol_id"] if "symbol_id" in keys else None,
+            "enclosing_class": r["enclosing_class"] if "enclosing_class" in keys else None,
+            "signature": r["signature"] if "signature" in keys else None,
+            "fields": fields_list,
+            "calls": calls_list,
+        })
+
+    cursor.execute(
+        "SELECT from_file, to_module FROM imports WHERE repo_id = ?",
+        (repo_id,),
+    )
+    imports_by_file: dict[str, list[str]] = {}
+    for r in cursor.fetchall():
+        imports_by_file.setdefault(r["from_file"], []).append(r["to_module"])
+
+    return [
+        {
+            "path": f_row["path"],
+            "language": f_row["language"],
+            "symbols": symbols_by_file.get(f_row["id"], []),
+            "imports": imports_by_file.get(f_row["path"], []),
+        }
+        for f_row in files_rows
+    ]
+
+
+def get_repo_structure(repo_id: int) -> dict | None:
+    conn = database.get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM repos WHERE id = ?", (repo_id,))
+        if not cursor.fetchone():
+            return None
+
+        return {
+            "repo_id": repo_id,
+            "files": _query_repo_files(cursor, repo_id),
+        }
+    finally:
+        conn.close()
+
+
+def get_repo_dump(repo_id: int) -> dict | None:
+    conn = database.get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, clone_path FROM repos WHERE id = ?", (repo_id,))
+        repo_row = cursor.fetchone()
+        if not repo_row:
+            return None
+
+        files = _query_repo_files(cursor, repo_id)
+        cursor.execute("SELECT caller, callee FROM call_edges WHERE repo_id = ?", (repo_id,))
+        calls = [{"caller": r["caller"], "callee": r["callee"]} for r in cursor.fetchall()]
+
+        return {
+            "repo_id": repo_id,
+            "repo_root": repo_row["clone_path"],
+            "files": files,
+            "call_graph": calls,
+        }
+    finally:
+        conn.close()
+
+
 def analyze_repo(url: str, repo_id: int | None = None) -> dict:
     clean_url = validate_github_url(url)
-
+    
     if repo_id is None:
         repo_id = prepare_repo(clean_url)
 
