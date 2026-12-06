@@ -1,3 +1,4 @@
+import threading
 from pathlib import Path
 from dataclasses import dataclass, field
 
@@ -11,6 +12,7 @@ PY_LANGUAGE = Language(tspython.language())
 JS_LANGUAGE = Language(tsjavascript.language())
 JAVA_LANGUAGE = Language(tsjava.language())
 
+_thread_local = threading.local()
 
 @dataclass
 class Symbol:
@@ -34,8 +36,15 @@ class FileAnalysis:
     imports: list[str] = field(default_factory=list)
 
 
-def _make_parser(language: Language) -> Parser:
-    return Parser(language)
+def _get_parser(name : str,language: Language) -> Parser:
+    parsers = getattr(_thread_local,"parsers",None)
+    if parsers is None:
+        parsers = {}
+        _thread_local.parsers = parsers
+    if name not in parsers:
+        parsers[name] = Parser(language)
+    return parsers[name]
+   
 
 
 def _node_text(node, source_bytes: bytes) -> str:
@@ -50,7 +59,7 @@ def _first_named_child_text(node, kind: str, source_bytes: bytes) -> str | None:
 
 
 def _parse_python(source: str) -> tuple[list[Symbol], list[str]]:
-    parser = _make_parser(PY_LANGUAGE)
+    parser = _get_parser("python",PY_LANGUAGE)
     source_bytes = source.encode("utf-8")
     tree = parser.parse(source_bytes)
     root = tree.root_node
@@ -132,7 +141,7 @@ def _parse_python(source: str) -> tuple[list[Symbol], list[str]]:
 
 
 def _parse_javascript(source: str) -> tuple[list[Symbol], list[str]]:
-    parser = _make_parser(JS_LANGUAGE)
+    parser = _get_parser("javascript",JS_LANGUAGE)
     source_bytes = source.encode("utf-8")
     tree = parser.parse(source_bytes)
     root = tree.root_node
@@ -226,7 +235,7 @@ def _parse_javascript(source: str) -> tuple[list[Symbol], list[str]]:
 
 
 def _parse_java(source: str) -> tuple[list[Symbol], list[str]]:
-    parser = _make_parser(JAVA_LANGUAGE)
+    parser = _get_parser("java",JAVA_LANGUAGE)
     source_bytes = source.encode("utf-8")
     tree = parser.parse(source_bytes)
     root = tree.root_node
