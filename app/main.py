@@ -43,6 +43,10 @@ def health():
     return {"status": "ok", "message": "RepoLens is running."}
 
 
+
+
+
+
 @app.post("/analyze", response_model=AnalyzeResponse, tags=["analysis"], status_code=202)
 def analyze(request: AnalyzeRequest, background_tasks: BackgroundTasks):
     try:
@@ -73,6 +77,9 @@ def analyze(request: AnalyzeRequest, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Analysis failed: {e}")
+
+
+
 
 
 @app.get("/repos/{repo_id}/status", response_model=RepoStatusResponse, tags=["analysis"])

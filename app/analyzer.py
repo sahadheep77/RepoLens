@@ -173,7 +173,7 @@ def get_repo_dump(repo_id: int) -> dict | None:
 
 def analyze_repo(url: str, repo_id: int | None = None) -> dict:
     clean_url = validate_github_url(url)
-
+    
     if repo_id is None:
         repo_id = prepare_repo(clean_url)
 
