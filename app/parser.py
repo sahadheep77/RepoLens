@@ -54,7 +54,7 @@ def _parse_python(source: str) -> tuple[list[Symbol], list[str]]:
     source_bytes = source.encode("utf-8")
     tree = parser.parse(source_bytes)
     root = tree.root_node
-    lines = source.splitlines()
+
     symbols: list[Symbol] = []
     imports: list[str] = []
 
@@ -65,8 +65,12 @@ def _parse_python(source: str) -> tuple[list[Symbol], list[str]]:
         if node.type == "function_definition":
             name_node = node.child_by_field_name("name")
             name = _node_text(name_node, source_bytes) if name_node else "<anonymous>"
-            row = node.start_point[0]
-            sig_line = lines[row].strip() if row < len(lines) else f"def {name}()"
+            body_node = node.child_by_field_name("body")
+            if body_node:
+                sig_bytes = source_bytes[node.start_byte:body_node.start_byte]
+                sig_line = " ".join(sig_bytes.decode("utf-8", errors="replace").split())
+            else:
+                sig_line = f"def {name}()"
             sym_id = f"{current_class}#{name}" if current_class else name
             symbols.append(Symbol(
                 id=sym_id,
