@@ -58,7 +58,7 @@ def _parse_python(source: str) -> tuple[list[Symbol], list[str]]:
     symbols: list[Symbol] = []
     imports: list[str] = []
 
-    def visit(node, current_class: str | None = None, depth: int = 0):
+    def visit(node, current_class: str | None = None, depth: int = 0,parent_fn:str | None = None):
         if depth > 3:
             return
 
@@ -71,17 +71,32 @@ def _parse_python(source: str) -> tuple[list[Symbol], list[str]]:
                 sig_line = " ".join(sig_bytes.decode("utf-8", errors="replace").split())
             else:
                 sig_line = f"def {name}()"
-            sym_id = f"{current_class}#{name}" if current_class else name
+            if parent_fn:
+                sym_id = f"{parent_fn}.{name}"
+                kind = "function"
+                fn_class = None
+            elif current_class:
+                sym_id = f"{current_class}#{name}"
+                kind = "method"
+                fn_class = current_class
+            else:
+                sym_id = name
+                kind = "function"
+                fn_class = None
+            
             symbols.append(Symbol(
                 id=sym_id,
-                kind="function" if not current_class else "method",
+                kind=kind,
                 name=name,
-                enclosing_class=current_class,
+                enclosing_class=fn_class,
                 signature=sig_line,
                 start_line=node.start_point[0] + 1,
                 end_line=node.end_point[0] + 1,
                 source=_node_text(node, source_bytes),
-            ))
+            ))  
+            for child in node.children:
+                visit(child, current_class=None, depth=depth, parent_fn=sym_id)
+            return
 
         elif node.type == "class_definition":
             name_node = node.child_by_field_name("name")
@@ -95,7 +110,7 @@ def _parse_python(source: str) -> tuple[list[Symbol], list[str]]:
                 source=_node_text(node, source_bytes),
             ))
             for child in node.children:
-                visit(child, current_class=name, depth=depth + 1)
+                visit(child, current_class=name, depth=depth + 1,parent_fn=None)
             return
 
         elif node.type == "import_statement":
@@ -110,7 +125,7 @@ def _parse_python(source: str) -> tuple[list[Symbol], list[str]]:
                 imports.append(_node_text(module_node, source_bytes))
 
         for child in node.children:
-            visit(child, current_class=current_class, depth=depth)
+            visit(child, current_class=current_class, depth=depth,parent_fn=parent_fn)
 
     visit(root)
     return symbols, imports
