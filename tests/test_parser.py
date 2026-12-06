@@ -139,6 +139,41 @@ def create_user(
         assert symbols[0].start_line == 1
         assert symbols[0].end_line == 5
 
+    def test_nested_function_inside_method(self):
+        source = """\
+class UserService:
+    def get_user(self, uid):
+        import json
+        def format_id():
+            return str(uid)
+        return format_id()
+"""
+        symbols, imports = _parse_python(source)
+        by_name = {s.name: s for s in symbols}
+        assert by_name["get_user"].kind == "method"
+        assert by_name["get_user"].id == "UserService#get_user"
+        assert by_name["get_user"].enclosing_class == "UserService"
+        assert by_name["format_id"].kind == "function"
+        assert by_name["format_id"].id == "UserService#get_user.format_id"
+        assert by_name["format_id"].enclosing_class is None
+        assert "json" in imports
+
+    def test_local_class_inside_function(self):
+        source = """\
+def make_greeter():
+    class Greeter:
+        def hello(self):
+            return "hi"
+    return Greeter()
+"""
+        symbols, _ = _parse_python(source)
+        by_name = {s.name: s for s in symbols}
+        assert by_name["make_greeter"].kind == "function"
+        assert by_name["Greeter"].kind == "class"
+        assert by_name["hello"].kind == "method"
+        assert by_name["hello"].id == "Greeter#hello"
+        assert by_name["hello"].enclosing_class == "Greeter"
+
 
 class TestJavaScriptParsing:
 
