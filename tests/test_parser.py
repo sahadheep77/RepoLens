@@ -124,6 +124,21 @@ def gamma():
         assert symbols == []
         assert imports == []
 
+    def test_multiline_function_signature(self):
+        source = """\
+def create_user(
+    name: str,
+    age: int,
+) -> dict:
+    return {"name": name, "age": age}
+"""
+        symbols, _ = _parse_python(source)
+        assert len(symbols) == 1
+        assert symbols[0].name == "create_user"
+        assert symbols[0].signature == "def create_user( name: str, age: int, ) -> dict:"
+        assert symbols[0].start_line == 1
+        assert symbols[0].end_line == 5
+
 
 class TestJavaScriptParsing:
 
