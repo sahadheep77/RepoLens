@@ -7,6 +7,7 @@ from app.graph import build_graph, rank_files
 from app.utils import clone_repo, walk_source_files, hash_file
 
 ACTIVE_STATUSES = {"PENDING", "CLONING", "PARSING", "INDEXING"}
+VALID_STATUSES = ACTIVE_STATUSES | {"READY", "FAILED"}
 
 
 class RepoNotReadyError(Exception):
@@ -54,19 +55,38 @@ def prepare_repo(url: str) -> int:
         conn.close()
 
 
-def set_repo_status(repo_id: int, status: str, progress: int = 0, error_message: str | None = None, files_processed: int = 0):
-    conn = database.get_connection()
+def set_repo_status(
+    repo_id: int,
+    status: str,
+    progress: int = 0,
+    error_message: str | None = None,
+    files_processed: int |None = None,
+    conn=None,
+):
+    if status not in VALID_STATUSES:
+        raise ValueError(f"Invalid repo status: {status}")
+
+    if not (0 <= progress <= 100):
+        raise ValueError(f"Progress must be between 0 and 100, got {progress}")
+
+    should_close = False
+    if conn is None:
+        conn = database.get_connection()
+        should_close = True
     try:
         cursor = conn.cursor()
         cursor.execute(
             """UPDATE repos
-               SET status = ?, progress = ?, error_message = ?, files_processed = ?, updated_at = datetime('now')
+               SET status = ?, progress = ?, error_message = ?, files_processed = COALESCE(?, files_processed), updated_at = datetime('now')
                WHERE id = ?""",
             (status, progress, error_message, files_processed, repo_id),
         )
+        if cursor.rowcount == 0:
+            raise ValueError(f"Repo {repo_id} not found.")
         conn.commit()
     finally:
-        conn.close()
+        if should_close:
+            conn.close()
 
 
 def get_repo_status(repo_id: int | None = None, url: str | None = None) -> dict | None:
@@ -197,7 +217,7 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
 
     conn = database.get_connection()
     try:
-        set_repo_status(repo_id, "CLONING", progress=15)
+        set_repo_status(repo_id, "CLONING", progress=15, conn=conn)
         clone_path = clone_repo(clean_url)
 
         cursor = conn.cursor()
@@ -207,7 +227,7 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
         )
         conn.commit()
 
-        set_repo_status(repo_id, "PARSING", progress=35)
+        set_repo_status(repo_id, "PARSING", progress=35, conn=conn)
         source_files = walk_source_files(clone_path)
         if not source_files:
             raise ValueError("No supported source files (Python, JavaScript, Java) found in this repo.")
@@ -287,11 +307,11 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
             all_file_imports.append((rel_path, analysis.imports))
             processed += 1
 
+            conn.commit()
+
             if idx % 10 == 0:
                 cur_progress = 35 + int((idx / max(1, total_source_count)) * 35)
-                set_repo_status(repo_id, "PARSING", progress=cur_progress, files_processed=processed + skipped)
-
-            conn.commit()
+                set_repo_status(repo_id, "PARSING", progress=cur_progress, files_processed=processed + skipped, conn=conn)
 
         if collected_call_edges:
             cursor.executemany(
@@ -300,7 +320,7 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
             )
             conn.commit()
 
-        set_repo_status(repo_id, "INDEXING", progress=75, files_processed=processed + skipped)
+        set_repo_status(repo_id, "INDEXING", progress=75, files_processed=processed + skipped, conn=conn)
 
         if not all_file_imports:
             cursor.execute("SELECT path FROM files WHERE repo_id = ?", (repo_id,))
@@ -314,12 +334,12 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
                 imps = [r["to_module"] for r in cursor.fetchall()]
                 all_file_imports.append((p, imps))
 
-        set_repo_status(repo_id, "INDEXING", progress=85, files_processed=processed + skipped)
+        set_repo_status(repo_id, "INDEXING", progress=85, files_processed=processed + skipped, conn=conn)
         embedder.embed_symbols(conn, repo_id)
 
         total_files = processed + skipped
         msg = f"Done. {processed} files parsed, {skipped} unchanged (skipped)."
-        set_repo_status(repo_id, "READY", progress=100, files_processed=total_files)
+        set_repo_status(repo_id, "READY", progress=100, files_processed=total_files, conn=conn)
 
         return {
             "repo_id": repo_id,
@@ -329,7 +349,8 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
             "message": msg,
         }
     except Exception as e:
-        set_repo_status(repo_id, "FAILED", progress=0, error_message=str(e))
+        conn.rollback()
+        set_repo_status(repo_id, "FAILED", progress=0, error_message=str(e), conn=conn)
         raise
     finally:
         conn.close()

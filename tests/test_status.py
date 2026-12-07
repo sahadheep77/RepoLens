@@ -192,3 +192,79 @@ class TestStructureAndDumpApi:
         assert res_failed.status_code == 409
         assert "FAILED" in res_failed.json()["detail"]
         assert "clone failed" in res_failed.json()["detail"]
+
+
+class TestSetRepoStatusValidation:
+
+    def test_rejects_invalid_status(self, isolated_db):
+        repo_id = analyzer.prepare_repo("https://github.com/org/status-check")
+        with pytest.raises(ValueError, match="Invalid repo status"):
+            analyzer.set_repo_status(repo_id, "UNKNOWN", progress=10)
+
+    def test_rejects_out_of_range_progress(self, isolated_db):
+        repo_id = analyzer.prepare_repo("https://github.com/org/progress-check")
+        with pytest.raises(ValueError, match="between 0 and 100"):
+            analyzer.set_repo_status(repo_id, "PARSING", progress=-1)
+        with pytest.raises(ValueError, match="between 0 and 100"):
+            analyzer.set_repo_status(repo_id, "PARSING", progress=101)
+
+    def test_raises_when_repo_id_missing(self, isolated_db):
+        with pytest.raises(ValueError, match="not found"):
+            analyzer.set_repo_status(999, "READY", progress=100)
+
+    def test_preserves_files_processed_when_omitted(self, isolated_db):
+        repo_id = analyzer.prepare_repo("https://github.com/org/preserve-count")
+        analyzer.set_repo_status(repo_id, "PARSING", progress=50, files_processed=14)
+        analyzer.set_repo_status(repo_id, "FAILED", progress=0, error_message="network drop")
+
+        status = analyzer.get_repo_status(repo_id=repo_id)
+        assert status["status"] == "FAILED"
+        assert status["files_processed"] == 14
+
+
+class TestAnalyzeRepoLocking:
+
+    def test_analyze_repo_with_files_does_not_lock_sqlite(self, isolated_db, tmp_path, monkeypatch):
+        repo_dir = tmp_path / "sample_repo"
+        repo_dir.mkdir()
+        (repo_dir / "main.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+        (repo_dir / "utils.py").write_text("def helper():\n    return 42\n", encoding="utf-8")
+
+        monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
+        monkeypatch.setattr(analyzer.embedder, "embed_symbols", lambda conn, repo_id: 0)
+
+        result = analyzer.analyze_repo("https://github.com/org/sample-repo")
+        assert result["status"] == "READY"
+        assert result["files_processed"] == 2
+
+        status = analyzer.get_repo_status(repo_id=result["repo_id"])
+        assert status["status"] == "READY"
+        assert status["progress"] == 100
+        assert status["files_processed"] == 2
+
+    def test_analyze_repo_rolls_back_and_marks_failed_on_error(self, isolated_db, tmp_path, monkeypatch):
+        repo_dir = tmp_path / "broken_repo"
+        repo_dir.mkdir()
+        (repo_dir / "main.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+
+        monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
+
+        def broken_embed(conn, repo_id):
+            conn.execute(
+                "INSERT INTO files (repo_id, path, language, file_hash) VALUES (?, ?, ?, ?)",
+                (repo_id, "uncommitted.py", "python", "xyz"),
+            )
+            raise RuntimeError("embedding boom")
+
+        monkeypatch.setattr(analyzer.embedder, "embed_symbols", broken_embed)
+
+        with pytest.raises(RuntimeError, match="embedding boom"):
+            analyzer.analyze_repo("https://github.com/org/broken-repo")
+
+        status = analyzer.get_repo_status(url="https://github.com/org/broken-repo")
+        assert status["status"] == "FAILED"
+        assert status["files_processed"] == 1
+        assert "embedding boom" in status["error_message"]
+
+        struct = analyzer.get_repo_structure(status["id"])
+        assert all(f["path"] != "uncommitted.py" for f in struct["files"])
