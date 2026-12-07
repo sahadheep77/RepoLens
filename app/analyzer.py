@@ -9,6 +9,16 @@ from app.utils import clone_repo, walk_source_files, hash_file
 ACTIVE_STATUSES = {"PENDING", "CLONING", "PARSING", "INDEXING"}
 
 
+class RepoNotReadyError(Exception):
+    def __init__(self, repo_id: int, status: str, error_message: str | None = None):
+        self.repo_id = repo_id
+        self.status = status
+        detail = f"Repo {repo_id} dump is unavailable while status is '{status}'."
+        if error_message:
+            detail = f"{detail} Error: {error_message}"
+        super().__init__(detail)
+
+
 def validate_github_url(url: str) -> str:
     url = url.strip().rstrip("/")
     if not url.startswith("https://github.com/"):
@@ -151,11 +161,18 @@ def get_repo_structure(repo_id: int) -> dict | None:
 def get_repo_dump(repo_id: int) -> dict | None:
     conn = database.get_connection()
     try:
+        conn.execute("BEGIN")
         cursor = conn.cursor()
-        cursor.execute("SELECT id, clone_path FROM repos WHERE id = ?", (repo_id,))
+        cursor.execute(
+            "SELECT clone_path, status, error_message FROM repos WHERE id = ?",
+            (repo_id,),
+        )
         repo_row = cursor.fetchone()
         if not repo_row:
             return None
+
+        if repo_row["status"] != "READY":
+            raise RepoNotReadyError(repo_id, repo_row["status"], repo_row["error_message"])
 
         files = _query_repo_files(cursor, repo_id)
         cursor.execute("SELECT caller, callee FROM call_edges WHERE repo_id = ?", (repo_id,))
@@ -168,6 +185,7 @@ def get_repo_dump(repo_id: int) -> dict | None:
             "call_graph": calls,
         }
     finally:
+        conn.rollback()
         conn.close()
 
 

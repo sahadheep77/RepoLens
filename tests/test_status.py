@@ -160,6 +160,7 @@ class TestStructureAndDumpApi:
         assert f["symbols"][0]["fields"] == ["private final OrderRepo repo;"]
         assert f["symbols"][0]["calls"] == ["com.example.OrderRepo#findById"]
 
+        analyzer.set_repo_status(repo_id, "READY", progress=100, files_processed=1)
         dump_res = client.get(f"/repos/{repo_id}/dump")
         assert dump_res.status_code == 200
         dump_body = dump_res.json()
@@ -172,3 +173,22 @@ class TestStructureAndDumpApi:
                 "callee": "com.example.OrderRepo#findById",
             }
         ]
+
+    def test_dump_returns_409_when_not_ready(self, isolated_db):
+        repo_id = analyzer.prepare_repo("https://github.com/org/in-progress")
+        client = TestClient(app)
+
+        res_pending = client.get(f"/repos/{repo_id}/dump")
+        assert res_pending.status_code == 409
+        assert "PENDING" in res_pending.json()["detail"]
+
+        analyzer.set_repo_status(repo_id, "PARSING", progress=50)
+        res_parsing = client.get(f"/repos/{repo_id}/dump")
+        assert res_parsing.status_code == 409
+        assert "PARSING" in res_parsing.json()["detail"]
+
+        analyzer.set_repo_status(repo_id, "FAILED", progress=0, error_message="clone failed")
+        res_failed = client.get(f"/repos/{repo_id}/dump")
+        assert res_failed.status_code == 409
+        assert "FAILED" in res_failed.json()["detail"]
+        assert "clone failed" in res_failed.json()["detail"]

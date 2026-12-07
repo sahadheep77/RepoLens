@@ -43,10 +43,6 @@ def health():
     return {"status": "ok", "message": "RepoLens is running."}
 
 
-
-
-
-
 @app.post("/analyze", response_model=AnalyzeResponse, tags=["analysis"], status_code=202)
 def analyze(request: AnalyzeRequest, background_tasks: BackgroundTasks):
     try:
@@ -79,9 +75,6 @@ def analyze(request: AnalyzeRequest, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=500, detail=f"Analysis failed: {e}")
 
 
-
-
-
 @app.get("/repos/{repo_id}/status", response_model=RepoStatusResponse, tags=["analysis"])
 def repo_status(repo_id: int):
     row = repo_analyzer.get_repo_status(repo_id=repo_id)
@@ -101,8 +94,11 @@ def repo_status(repo_id: int):
 
 @app.get("/repos/{repo_id}/dump", response_model=RepoDumpResponse, tags=["export"])
 def repo_dump(repo_id: int):
+    try:
+        dump = repo_analyzer.get_repo_dump(repo_id)
+    except repo_analyzer.RepoNotReadyError as e:
+        raise HTTPException(status_code=409, detail=str(e))
 
-    dump = repo_analyzer.get_repo_dump(repo_id)
     if not dump:
         raise HTTPException(status_code=404, detail=f"Repo {repo_id} not found.")
     return RepoDumpResponse(**dump)
