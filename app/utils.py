@@ -3,6 +3,7 @@ import os
 import shutil
 from pathlib import Path
 
+from app.exceptions import GitCloneError
 import git
 
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
@@ -45,8 +46,8 @@ def clone_repo(url: str) -> Path:
         except git.GitCommandError as e:
             safe_msg = str(e).encode("ascii", errors="replace").decode("ascii")
             if "not found" in safe_msg.lower() or "repository" in safe_msg.lower():
-                raise ValueError(f"Repo not found or is private: {url}") from e
-            raise ValueError(f"Git clone failed: {safe_msg}") from e
+                raise GitCloneError(f"Repo not found or is private: {url}") from e
+            raise GitCloneError(f"Git clone failed: {safe_msg}") from e
 
     return clone_path
 
