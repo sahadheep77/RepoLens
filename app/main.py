@@ -1,9 +1,11 @@
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi import FastAPI, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 
 from app import database
 from app import analyzer as repo_analyzer
 from app import embedder
+from app.error_handlers import register_exception_handlers
+from app.exceptions import EmbeddingsNotFoundError, RepoNotFoundError
 from app.graph import build_graph, rank_files, get_graph_data
 from app.models import (
     AnalyzeRequest, AnalyzeResponse,
@@ -19,7 +21,7 @@ app = FastAPI(
     description="Static code analysis, AST dependency graph, and local semantic search engine.",
     version="1.0.0",
 )
-
+register_exception_handlers(app)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -45,41 +47,36 @@ def health():
 
 @app.post("/analyze", response_model=AnalyzeResponse, tags=["analysis"], status_code=202)
 def analyze(request: AnalyzeRequest, background_tasks: BackgroundTasks):
-    try:
-        existing = repo_analyzer.get_repo_status(url=request.url)
-        if existing and existing["status"] in repo_analyzer.ACTIVE_STATUSES:
-            return AnalyzeResponse(
-                repo_id=existing["id"],
-                url=existing["url"],
-                status=existing["status"],
-                files_processed=existing["files_processed"],
-                message=f"Analysis already in progress ({existing['status']} - {existing['progress']}%). Monitor GET /repos/{existing['id']}/status for live progress.",
-            )
-
-        repo_id = repo_analyzer.prepare_repo(request.url)
-        if request.sync:
-            result = repo_analyzer.analyze_repo(request.url, repo_id=repo_id)
-            return AnalyzeResponse(**result)
-
-        background_tasks.add_task(repo_analyzer.analyze_repo, request.url, repo_id)
+    existing = repo_analyzer.get_repo_status(url=request.url)
+    if repo_analyzer.is_job_active(existing):
         return AnalyzeResponse(
-            repo_id=repo_id,
-            url=request.url,
-            status="PENDING",
-            files_processed=0,
-            message=f"Analysis started in background. Monitor GET /repos/{repo_id}/status for live progress."
+            repo_id=existing["id"],
+            url=existing["url"],
+            status=existing["status"],
+            files_processed=existing["files_processed"],
+            message=f"Analysis already in progress ({existing['status']} - {existing['progress']}%). Monitor GET /repos/{existing['id']}/status for live progress.",
         )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Analysis failed: {e}")
+
+    repo_id = repo_analyzer.prepare_repo(request.url)
+    if request.sync:
+        result = repo_analyzer.analyze_repo(request.url, repo_id=repo_id)
+        return AnalyzeResponse(**result)
+
+    background_tasks.add_task(repo_analyzer.analyze_repo, request.url, repo_id)
+    return AnalyzeResponse(
+        repo_id=repo_id,
+        url=request.url,
+        status="PENDING",
+        files_processed=0,
+        message=f"Analysis started in background. Monitor GET /repos/{repo_id}/status for live progress."
+    )
 
 
 @app.get("/repos/{repo_id}/status", response_model=RepoStatusResponse, tags=["analysis"])
 def repo_status(repo_id: int):
     row = repo_analyzer.get_repo_status(repo_id=repo_id)
     if not row:
-        raise HTTPException(status_code=404, detail=f"Repo {repo_id} not found.")
+        raise RepoNotFoundError(repo_id)
 
     return RepoStatusResponse(
         repo_id=row["id"],
@@ -94,22 +91,12 @@ def repo_status(repo_id: int):
 
 @app.get("/repos/{repo_id}/dump", response_model=RepoDumpResponse, tags=["export"])
 def repo_dump(repo_id: int):
-    try:
-        dump = repo_analyzer.get_repo_dump(repo_id)
-    except repo_analyzer.RepoNotReadyError as e:
-        raise HTTPException(status_code=409, detail=str(e))
-
-    if not dump:
-        raise HTTPException(status_code=404, detail=f"Repo {repo_id} not found.")
-    return RepoDumpResponse(**dump)
+    return RepoDumpResponse(**repo_analyzer.get_repo_dump(repo_id))
 
 
 @app.get("/repos/{repo_id}/structure", response_model=StructureResponse, tags=["analysis"])
 def structure(repo_id: int):
-    struct = repo_analyzer.get_repo_structure(repo_id)
-    if not struct:
-        raise HTTPException(status_code=404, detail=f"Repo {repo_id} not found.")
-    return StructureResponse(**struct)
+    return StructureResponse(**repo_analyzer.get_repo_structure(repo_id))
 
 
 @app.get("/repos/{repo_id}/important", response_model=ImportantFilesResponse, tags=["analysis"])
@@ -117,10 +104,7 @@ def important_files(repo_id: int):
     conn = database.get_connection()
     try:
         cursor = conn.cursor()
-
-        cursor.execute("SELECT id FROM repos WHERE id = ?", (repo_id,))
-        if not cursor.fetchone():
-            raise HTTPException(status_code=404, detail=f"Repo {repo_id} not found.")
+        repo_analyzer.ensure_repo_exists(cursor, repo_id)
 
         cursor.execute("SELECT path FROM files WHERE repo_id = ?", (repo_id,))
         file_paths = [r["path"] for r in cursor.fetchall()]
@@ -153,10 +137,7 @@ def repo_graph(repo_id: int):
     conn = database.get_connection()
     try:
         cursor = conn.cursor()
-
-        cursor.execute("SELECT id FROM repos WHERE id = ?", (repo_id,))
-        if not cursor.fetchone():
-            raise HTTPException(status_code=404, detail=f"Repo {repo_id} not found.")
+        repo_analyzer.ensure_repo_exists(cursor, repo_id)
 
         cursor.execute("SELECT path FROM files WHERE repo_id = ?", (repo_id,))
         file_paths = [r["path"] for r in cursor.fetchall()]
@@ -188,10 +169,7 @@ def search(repo_id: int, request: SearchRequest):
     conn = database.get_connection()
     try:
         cursor = conn.cursor()
-
-        cursor.execute("SELECT id FROM repos WHERE id = ?", (repo_id,))
-        if not cursor.fetchone():
-            raise HTTPException(status_code=404, detail=f"Repo {repo_id} not found.")
+        repo_analyzer.ensure_repo_exists(cursor, repo_id)
 
         cursor.execute("""
             SELECT COUNT(*) as cnt FROM embeddings e
@@ -200,10 +178,7 @@ def search(repo_id: int, request: SearchRequest):
             WHERE f.repo_id = ?
         """, (repo_id,))
         if cursor.fetchone()["cnt"] == 0:
-            raise HTTPException(
-                status_code=400,
-                detail="No embeddings found. Run POST /analyze first.",
-            )
+            raise EmbeddingsNotFoundError()
 
         raw_results = embedder.search(conn, repo_id, request.query, top_k=request.top_k)
 

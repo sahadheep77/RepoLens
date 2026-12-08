@@ -79,3 +79,52 @@ class TestHashEdgeCases:
         result = hash_file(f)
         assert len(result) == 64
         assert hash_file(f) == result
+
+
+class TestGlobalExceptionHandlers:
+
+    @pytest.fixture
+    def client(self, tmp_path, monkeypatch):
+        from fastapi.testclient import TestClient
+        from app import database
+        from app.main import app
+
+        monkeypatch.setattr(database, "DB_PATH", tmp_path / "test_errors.db")
+        monkeypatch.setattr(database, "_initialized", False)
+        database.init_db()
+        return TestClient(app)
+
+    def test_invalid_url_returns_400(self, client):
+        res = client.post("/analyze", json={"url": "https://gitlab.com/user/repo"})
+        assert res.status_code == 400
+        assert "GitHub" in res.json()["detail"]
+
+    def test_missing_repo_returns_404_across_routes(self, client):
+        for path in ("/repos/999/status", "/repos/999/structure", "/repos/999/dump", "/repos/999/important", "/repos/999/graph"):
+            res = client.get(path)
+            assert res.status_code == 404, f"Expected 404 on {path}, got {res.status_code}"
+            assert res.json()["detail"] == "Repo 999 not found."
+
+        search_res = client.post("/repos/999/search", json={"query": "hello"})
+        assert search_res.status_code == 404
+        assert search_res.json()["detail"] == "Repo 999 not found."
+
+    def test_search_without_embeddings_returns_400(self, client):
+        from app import analyzer
+
+        repo_id = analyzer.prepare_repo("https://github.com/org/empty-embeddings")
+        res = client.post(f"/repos/{repo_id}/search", json={"query": "hello"})
+        assert res.status_code == 400
+        assert "No embeddings found" in res.json()["detail"]
+
+    def test_git_clone_error_returns_502(self, client, monkeypatch):
+        from app import analyzer
+        from app.exceptions import GitCloneError
+
+        def fail_clone(url):
+            raise GitCloneError(f"Repo not found or is private: {url}")
+
+        monkeypatch.setattr(analyzer, "clone_repo", fail_clone)
+        res = client.post("/analyze", json={"url": "https://github.com/org/private-repo", "sync": True})
+        assert res.status_code == 502
+        assert "Repo not found or is private" in res.json()["detail"]

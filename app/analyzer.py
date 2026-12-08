@@ -1,33 +1,35 @@
 import json
 from pathlib import Path
 
+from app.exceptions import (
+    EmptyRepoError,
+    InvalidRepoUrlError,
+    RepoNotFoundError,
+    RepoNotReadyError,
+)
 from app import database, embedder
 from app.parser import parse_file
 from app.graph import build_graph, rank_files
 from app.utils import clone_repo, walk_source_files, hash_file
-
+from datetime import datetime, timezone
 ACTIVE_STATUSES = {"PENDING", "CLONING", "PARSING", "INDEXING"}
 VALID_STATUSES = ACTIVE_STATUSES | {"READY", "FAILED"}
-
-
-class RepoNotReadyError(Exception):
-    def __init__(self, repo_id: int, status: str, error_message: str | None = None):
-        self.repo_id = repo_id
-        self.status = status
-        detail = f"Repo {repo_id} dump is unavailable while status is '{status}'."
-        if error_message:
-            detail = f"{detail} Error: {error_message}"
-        super().__init__(detail)
-
+STALE_JOB_MINUTES = 15
 
 def validate_github_url(url: str) -> str:
     url = url.strip().rstrip("/")
-    if not url.startswith("https://github.com/"):
-        raise ValueError("Only public GitHub URLs are supported (https://github.com/…)")
-    parts = url.replace("https://github.com/", "").split("/")
-    if len(parts) < 2 or not parts[0] or not parts[1]:
-        raise ValueError("URL must be in the form https://github.com/owner/repo")
-    return url
+    prefix = "https://github.com/"
+    if not url.lower().startswith(prefix):
+        raise InvalidRepoUrlError("Only public GitHub URLs are supported (https://github.com/…)")
+    parts = url[len(prefix):].split("/")
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise InvalidRepoUrlError("URL must be in the form https://github.com/owner/repo")
+    owner, repo = parts[0].lower(), parts[1].lower()
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    if not repo or "?" in repo or "#" in repo:
+        raise InvalidRepoUrlError("URL must be in the form https://github.com/owner/repo")
+    return f"https://github.com/{owner}/{repo}"
 
 
 def prepare_repo(url: str) -> int:
@@ -82,7 +84,7 @@ def set_repo_status(
             (status, progress, error_message, files_processed, repo_id),
         )
         if cursor.rowcount == 0:
-            raise ValueError(f"Repo {repo_id} not found.")
+            raise RepoNotFoundError(repo_id)
         conn.commit()
     finally:
         if should_close:
@@ -102,7 +104,7 @@ def get_repo_status(repo_id: int | None = None, url: str | None = None) -> dict 
     try:
         cursor = conn.cursor()
         cursor.execute(
-            f"SELECT id, url, status, progress, files_processed, error_message FROM repos WHERE {column} = ?",
+            f"SELECT id, url, status, progress, files_processed, error_message, updated_at FROM repos WHERE {column} = ?",
             (value,),
         )
         row = cursor.fetchone()
@@ -110,7 +112,20 @@ def get_repo_status(repo_id: int | None = None, url: str | None = None) -> dict 
     finally:
         conn.close()
 
-
+def is_job_active(repo: dict | None) -> bool:
+    if not repo or repo.get("status") not in ACTIVE_STATUSES:
+        return False
+    updated_at = repo.get("updated_at")
+    if not updated_at:
+        return False
+    try:
+        last_update = datetime.fromisoformat(updated_at).replace(tzinfo=timezone.utc)
+        age_seconds = (datetime.now(timezone.utc) - last_update).total_seconds()
+        return age_seconds <= STALE_JOB_MINUTES * 60
+    except ValueError:
+        return False
+    
+    
 def _query_repo_files(cursor, repo_id: int) -> list[dict]:
     cursor.execute(
         "SELECT id, path, language FROM files WHERE repo_id = ?",
@@ -162,13 +177,18 @@ def _query_repo_files(cursor, repo_id: int) -> list[dict]:
     ]
 
 
-def get_repo_structure(repo_id: int) -> dict | None:
+def ensure_repo_exists(cursor, repo_id: int) -> None:
+    """Verify a repo row exists, raising RepoNotFoundError otherwise."""
+    cursor.execute("SELECT id FROM repos WHERE id = ?", (repo_id,))
+    if not cursor.fetchone():
+        raise RepoNotFoundError(repo_id)
+
+
+def get_repo_structure(repo_id: int) -> dict:
     conn = database.get_connection()
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT id FROM repos WHERE id = ?", (repo_id,))
-        if not cursor.fetchone():
-            return None
+        ensure_repo_exists(cursor, repo_id)
 
         return {
             "repo_id": repo_id,
@@ -178,7 +198,7 @@ def get_repo_structure(repo_id: int) -> dict | None:
         conn.close()
 
 
-def get_repo_dump(repo_id: int) -> dict | None:
+def get_repo_dump(repo_id: int) -> dict:
     conn = database.get_connection()
     try:
         conn.execute("BEGIN")
@@ -189,7 +209,7 @@ def get_repo_dump(repo_id: int) -> dict | None:
         )
         repo_row = cursor.fetchone()
         if not repo_row:
-            return None
+            raise RepoNotFoundError(repo_id)
 
         if repo_row["status"] != "READY":
             raise RepoNotReadyError(repo_id, repo_row["status"], repo_row["error_message"])
@@ -230,7 +250,7 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
         set_repo_status(repo_id, "PARSING", progress=35, conn=conn)
         source_files = walk_source_files(clone_path)
         if not source_files:
-            raise ValueError("No supported source files (Python, JavaScript, Java) found in this repo.")
+            raise EmptyRepoError("No supported source files (Python, JavaScript, Java) found in this repo.")
 
         cursor.execute("DELETE FROM call_edges WHERE repo_id = ?", (repo_id,))
         conn.commit()
