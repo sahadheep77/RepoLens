@@ -31,19 +31,24 @@ def clone_repo(url: str) -> Path:
     clean = url.rstrip("/").replace("https://github.com/", "").replace("/", "__")
     clone_path = REPOS_DIR / clean
 
-    if clone_path.exists():
+    if (clone_path / ".git").exists():
         try:
-            repo = git.Repo(clone_path)
+            # GitPython library
+            repo = git.Repo(clone_path) 
             repo.remotes.origin.pull(kill_after_timeout=30)
             print(f"[GIT] Pulled latest: {clone_path}")
         except Exception as e:
             safe_msg = str(e).encode("ascii", errors="replace").decode("ascii")
             print(f"[GIT] Pull skipped ({safe_msg}), using existing checkout")
     else:
+        if clone_path.exists():
+            shutil.rmtree(clone_path,ignore_errors = True)
         try:
+            # GitPython library
             git.Repo.clone_from(url, clone_path, depth=1)
             print(f"[GIT] Cloned {url} -> {clone_path}")
         except git.GitCommandError as e:
+            shutil.rmtree(clone_path,ignore_errors = True)
             safe_msg = str(e).encode("ascii", errors="replace").decode("ascii")
             if "not found" in safe_msg.lower() or "repository" in safe_msg.lower():
                 raise GitCloneError(f"Repo not found or is private: {url}") from e
