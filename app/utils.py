@@ -45,7 +45,7 @@ def clone_repo(url: str) -> Path:
             shutil.rmtree(clone_path,ignore_errors = True)
         try:
             # GitPython library
-            git.Repo.clone_from(url, clone_path, depth=1)
+            git.Repo.clone_from(url, clone_path, depth=1,kill_after_timeout=60)
             print(f"[GIT] Cloned {url} -> {clone_path}")
         except git.GitCommandError as e:
             shutil.rmtree(clone_path,ignore_errors = True)

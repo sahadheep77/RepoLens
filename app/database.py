@@ -89,10 +89,13 @@ def init_db(conn: sqlite3.Connection | None = None) -> None:
         CREATE TABLE IF NOT EXISTS call_edges (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
             repo_id     INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+            file_id     INTEGER REFERENCES files(id) ON DELETE CASCADE,
             caller      TEXT    NOT NULL,
             callee      TEXT    NOT NULL
         )
     """)
+
+    _add_column_if_missing(cursor, "call_edges", "file_id INTEGER REFERENCES files(id) ON DELETE CASCADE")
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS embeddings (

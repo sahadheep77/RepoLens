@@ -252,13 +252,10 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
         if not source_files:
             raise EmptyRepoError("No supported source files (Python, JavaScript, Java) found in this repo.")
 
-        cursor.execute("DELETE FROM call_edges WHERE repo_id = ?", (repo_id,))
-        conn.commit()
-
         processed = 0
         skipped = 0
         all_file_imports: list[tuple[str, list[str]]] = []
-        collected_call_edges: list[tuple[str, str]] = []
+        collected_call_edges: list[tuple[int, str, str]] = []
 
         total_source_count = len(source_files)
 
@@ -293,6 +290,7 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
                     (new_hash, file_id),
                 )
                 cursor.execute("DELETE FROM symbols WHERE file_id = ?", (file_id,))
+                cursor.execute("DELETE FROM call_edges WHERE file_id = ?", (file_id,))
                 cursor.execute(
                     "DELETE FROM imports WHERE repo_id = ? AND from_file = ?",
                     (repo_id, rel_path),
@@ -316,7 +314,7 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
 
                 if sym.id and sym.calls:
                     for callee in sym.calls:
-                        collected_call_edges.append((sym.id, callee))
+                        collected_call_edges.append((file_id, sym.id, callee))
 
             for imp in analysis.imports:
                 cursor.execute(
@@ -335,8 +333,8 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
 
         if collected_call_edges:
             cursor.executemany(
-                "INSERT INTO call_edges (repo_id, caller, callee) VALUES (?, ?, ?)",
-                [(repo_id, c[0], c[1]) for c in collected_call_edges],
+                "INSERT INTO call_edges (repo_id, file_id, caller, callee) VALUES (?, ?, ?, ?)",
+                [(repo_id, f_id, caller, callee) for f_id, caller, callee in collected_call_edges],
             )
             conn.commit()
 
