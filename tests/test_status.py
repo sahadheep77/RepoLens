@@ -268,3 +268,26 @@ class TestAnalyzeRepoLocking:
 
         struct = analyzer.get_repo_structure(status["id"])
         assert all(f["path"] != "uncommitted.py" for f in struct["files"])
+
+    def test_rerun_preserves_call_edges_for_unchanged_files(self, isolated_db, tmp_path, monkeypatch):
+        repo_dir = tmp_path / "java_repo"
+        repo_dir.mkdir()
+        (repo_dir / "OrderService.java").write_text(
+            "package com.example;\n"
+            "public class OrderService {\n"
+            "    public void checkout() { process(); }\n"
+            "    public void process() {}\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
+        monkeypatch.setattr(analyzer.embedder, "embed_symbols", lambda conn, repo_id: 0)
+
+        first = analyzer.analyze_repo("https://github.com/org/java-repo")
+        second = analyzer.analyze_repo("https://github.com/org/java-repo", repo_id=first["repo_id"])
+
+        assert "1 unchanged (skipped)" in second["message"]
+        dump = analyzer.get_repo_dump(first["repo_id"])
+        assert len(dump["call_graph"]) == 1
+        assert dump["call_graph"][0]["caller"] == "com.example.OrderService#checkout()"
