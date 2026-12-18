@@ -35,7 +35,7 @@ class FileAnalysis:
     symbols: list[Symbol] = field(default_factory=list)
     imports: list[str] = field(default_factory=list)
 
-
+#again
 def _get_parser(name : str,language: Language) -> Parser:
     parsers = getattr(_thread_local,"parsers",None)
     if parsers is None:
@@ -50,12 +50,6 @@ def _get_parser(name : str,language: Language) -> Parser:
 def _node_text(node, source_bytes: bytes) -> str:
     return source_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="replace")
 
-
-def _first_named_child_text(node, kind: str, source_bytes: bytes) -> str | None:
-    for child in node.children:
-        if child.type == kind:
-            return _node_text(child, source_bytes)
-    return None
 
 
 def _parse_python(source: str) -> tuple[list[Symbol], list[str]]:

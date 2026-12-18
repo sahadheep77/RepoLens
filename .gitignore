@@ -17,6 +17,7 @@ env/
 
 # Cloned repos (stored temporarily)
 repos/
+data/
 
 # Pytest cache
 .pytest_cache/
