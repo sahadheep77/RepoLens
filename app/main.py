@@ -105,67 +105,28 @@ def structure(repo_id: int):
 
 @app.get("/repos/{repo_id}/important", response_model=ImportantFilesResponse, tags=["analysis"])
 def important_files(repo_id: int):
-    conn = database.get_connection()
-    try:
-        cursor = conn.cursor()
-        repo_analyzer.ensure_repo_exists(cursor, repo_id)
+    files_with_imports = repo_analyzer.get_files_with_imports(repo_id)
+    graph = build_graph(files_with_imports)
+    ranked = rank_files(graph, top_n=10)
 
-        cursor.execute("SELECT path FROM files WHERE repo_id = ?", (repo_id,))
-        file_paths = [r["path"] for r in cursor.fetchall()]
-
-        files_with_imports = []
-        for path in file_paths:
-            cursor.execute(
-                "SELECT to_module FROM imports WHERE repo_id = ? AND from_file = ?",
-                (repo_id, path),
-            )
-            imps = [r["to_module"] for r in cursor.fetchall()]
-            files_with_imports.append((path, imps))
-
-        graph = build_graph(files_with_imports)
-        ranked = rank_files(graph, top_n=10)
-
-        result = [
-            ImportantFile(path=path, score=round(score, 6), rank=i + 1)
-            for i, (path, score) in enumerate(ranked)
-        ]
-
-        return ImportantFilesResponse(repo_id=repo_id, files=result)
-
-    finally:
-        conn.close()
+    result = [
+        ImportantFile(path=path, score=round(score, 6), rank=i + 1)
+        for i, (path, score) in enumerate(ranked)
+    ]
+    return ImportantFilesResponse(repo_id=repo_id, files=result)
 
 
 @app.get("/repos/{repo_id}/graph", response_model=GraphResponse, tags=["analysis"])
 def repo_graph(repo_id: int):
-    conn = database.get_connection()
-    try:
-        cursor = conn.cursor()
-        repo_analyzer.ensure_repo_exists(cursor, repo_id)
+    files_with_imports = repo_analyzer.get_files_with_imports(repo_id)
+    graph = build_graph(files_with_imports)
+    graph_data = get_graph_data(graph)
 
-        cursor.execute("SELECT path FROM files WHERE repo_id = ?", (repo_id,))
-        file_paths = [r["path"] for r in cursor.fetchall()]
-
-        files_with_imports = []
-        for path in file_paths:
-            cursor.execute(
-                "SELECT to_module FROM imports WHERE repo_id = ? AND from_file = ?",
-                (repo_id, path),
-            )
-            imps = [r["to_module"] for r in cursor.fetchall()]
-            files_with_imports.append((path, imps))
-
-        graph = build_graph(files_with_imports)
-        graph_data = get_graph_data(graph)
-
-        return GraphResponse(
-            repo_id=repo_id,
-            nodes=graph_data["nodes"],
-            edges=graph_data["edges"],
-        )
-
-    finally:
-        conn.close()
+    return GraphResponse(
+        repo_id=repo_id,
+        nodes=graph_data["nodes"],
+        edges=graph_data["edges"],
+    )
 
 
 @app.post("/repos/{repo_id}/search", response_model=SearchResponse, tags=["search"])

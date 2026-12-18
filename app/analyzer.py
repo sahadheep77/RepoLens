@@ -178,7 +178,6 @@ def _query_repo_files(cursor, repo_id: int) -> list[dict]:
 
 
 def ensure_repo_exists(cursor, repo_id: int) -> None:
-    """Verify a repo row exists, raising RepoNotFoundError otherwise."""
     cursor.execute("SELECT id FROM repos WHERE id = ?", (repo_id,))
     if not cursor.fetchone():
         raise RepoNotFoundError(repo_id)
@@ -194,6 +193,28 @@ def get_repo_structure(repo_id: int) -> dict:
             "repo_id": repo_id,
             "files": _query_repo_files(cursor, repo_id),
         }
+    finally:
+        conn.close()
+
+
+def get_files_with_imports(repo_id: int) -> list[tuple[str, list[str]]]:
+    conn = database.get_connection()
+    try:
+        cursor = conn.cursor()
+        ensure_repo_exists(cursor, repo_id)
+
+        cursor.execute("SELECT path FROM files WHERE repo_id = ?", (repo_id,))
+        file_paths = [r["path"] for r in cursor.fetchall()]
+
+        cursor.execute(
+            "SELECT from_file, to_module FROM imports WHERE repo_id = ?",
+            (repo_id,),
+        )
+        imports_by_file: dict[str, list[str]] = {}
+        for r in cursor.fetchall():
+            imports_by_file.setdefault(r["from_file"], []).append(r["to_module"])
+
+        return [(path, imports_by_file.get(path, [])) for path in file_paths]
     finally:
         conn.close()
 
@@ -254,7 +275,6 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
 
         processed = 0
         skipped = 0
-        all_file_imports: list[tuple[str, list[str]]] = []
         collected_call_edges: list[tuple[int, str, str]] = []
 
         total_source_count = len(source_files)
@@ -271,12 +291,6 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
 
             if existing and existing["file_hash"] == new_hash:
                 skipped += 1
-                cursor.execute(
-                    "SELECT to_module FROM imports WHERE repo_id = ? AND from_file = ?",
-                    (repo_id, rel_path),
-                )
-                cached_imports = [r["to_module"] for r in cursor.fetchall()]
-                all_file_imports.append((rel_path, cached_imports))
                 continue
 
             analysis = parse_file(file_path, clone_path)
@@ -322,7 +336,6 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
                     (repo_id, rel_path, imp),
                 )
 
-            all_file_imports.append((rel_path, analysis.imports))
             processed += 1
 
             conn.commit()
@@ -337,20 +350,6 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
                 [(repo_id, f_id, caller, callee) for f_id, caller, callee in collected_call_edges],
             )
             conn.commit()
-
-        set_repo_status(repo_id, "INDEXING", progress=75, files_processed=processed + skipped, conn=conn)
-
-        if not all_file_imports:
-            cursor.execute("SELECT path FROM files WHERE repo_id = ?", (repo_id,))
-            all_paths = [r["path"] for r in cursor.fetchall()]
-            all_file_imports = []
-            for p in all_paths:
-                cursor.execute(
-                    "SELECT to_module FROM imports WHERE repo_id = ? AND from_file = ?",
-                    (repo_id, p),
-                )
-                imps = [r["to_module"] for r in cursor.fetchall()]
-                all_file_imports.append((p, imps))
 
         set_repo_status(repo_id, "INDEXING", progress=85, files_processed=processed + skipped, conn=conn)
         embedder.embed_symbols(conn, repo_id)
