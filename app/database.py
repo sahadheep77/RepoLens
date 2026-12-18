@@ -1,7 +1,8 @@
+import os
 import sqlite3
 from pathlib import Path
 
-DB_PATH = Path(__file__).parent.parent / "repolens.db"
+DB_PATH = Path(os.environ.get("REPOLENS_DB_PATH", str(Path(__file__).parent.parent / "repolens.db")))
 _initialized = False
 
 
@@ -15,6 +16,7 @@ def _add_column_if_missing(cursor: sqlite3.Cursor, table: str, col_def: str) -> 
 def init_db(conn: sqlite3.Connection | None = None) -> None:
     should_close = False
     if conn is None:
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(DB_PATH), timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
@@ -112,6 +114,7 @@ def init_db(conn: sqlite3.Connection | None = None) -> None:
 
 def get_connection() -> sqlite3.Connection:
     global _initialized
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(DB_PATH), timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")

@@ -6,9 +6,10 @@ services:
       - "8000:8000"
     volumes:
       - ./repos:/app/repos
-      - ./repolens.db:/app/repolens.db
+      - ./data:/app/data
     environment:
       - PYTHONIOENCODING=utf-8
       - PYTHONUTF8=1
+      - REPOLENS_DB_PATH=/app/data/repolens.db
     restart: unless-stopped
 

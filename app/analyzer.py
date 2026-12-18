@@ -301,7 +301,7 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
                     (repo_id, rel_path, language, new_hash),
                 )
                 file_id = cursor.lastrowid
-
+            
             for sym in analysis.symbols:
                 fields_str = json.dumps(sym.fields) if sym.fields else None
                 calls_str = json.dumps(sym.calls) if sym.calls else None

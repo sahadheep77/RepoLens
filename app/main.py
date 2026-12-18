@@ -1,3 +1,5 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -16,10 +18,17 @@ from app.models import (
     RepoDumpResponse,
 )
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    database.init_db()
+    yield
+
+
 app = FastAPI(
     title="RepoLens",
     description="Static code analysis, AST dependency graph, and local semantic search engine.",
     version="1.0.0",
+    lifespan=lifespan,
 )
 register_exception_handlers(app)
 app.add_middleware(
@@ -28,11 +37,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-
-@app.on_event("startup")
-def startup():
-    database.init_db()
 
 
 @app.get("/", tags=["health"])

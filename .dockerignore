@@ -8,6 +8,7 @@ __pycache__/
 .pytest_cache/
 .git/
 repos/
+data/
 *.db
 *.db-wal
 *.db-shm
