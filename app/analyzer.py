@@ -37,34 +37,68 @@ ACTIVE_STATUSES = {"PENDING", "CLONING", "PARSING", "INDEXING"}
 VALID_STATUSES = ACTIVE_STATUSES | {"READY", "FAILED"}
 STALE_JOB_MINUTES = 15
 _active_embeddings: set[tuple[str, int]] = set()
+_rerun_embeddings: set[tuple[str, int]] = set()
 _embedding_lock = threading.Lock()
+_EMBEDDING_WARNING = "Embeddings skipped due to an internal error."
 
 
 def _run_embeddings_safely(repo_id: int, db_path: Path, job_key: tuple[str, int]) -> None:
     bg_conn = None
+    prev_failed = False
     try:
         bg_conn = database.get_connection(db_path=db_path)
-        embedder.embed_symbols(bg_conn, repo_id)
-    except Exception:
-        if bg_conn is not None:
-            bg_conn.rollback()
-        logger.exception("Background embedding generation failed for repo %s", repo_id)
-        if bg_conn is not None:
+        while True:
+            failed = False
             try:
-                bg_conn.execute(
-                    """UPDATE repos
-                       SET error_message = ?, updated_at = datetime('now')
-                       WHERE id = ? AND status = 'READY'""",
-                    ("Embeddings skipped due to an internal error.", repo_id),
-                )
-                bg_conn.commit()
+                embedder.embed_symbols(bg_conn, repo_id)
             except Exception:
-                logger.exception("Failed to record embedding warning for repo %s", repo_id)
+                failed = True
+                bg_conn.rollback()
+                logger.exception("Background embedding generation failed for repo %s", repo_id)
+
+            with _embedding_lock:
+                if job_key in _rerun_embeddings:
+                    _rerun_embeddings.discard(job_key)
+                    prev_failed = prev_failed or failed
+                    continue
+
+            if failed:
+                prev_failed = True
+                try:
+                    bg_conn.execute(
+                        """UPDATE repos
+                           SET error_message = ?, updated_at = datetime('now')
+                           WHERE id = ? AND status = 'READY'""",
+                        (_EMBEDDING_WARNING, repo_id),
+                    )
+                    bg_conn.commit()
+                except Exception:
+                    logger.exception("Failed to record embedding warning for repo %s", repo_id)
+            elif prev_failed:
+                prev_failed = False
+                try:
+                    bg_conn.execute(
+                        """UPDATE repos
+                           SET error_message = NULL, updated_at = datetime('now')
+                           WHERE id = ? AND status = 'READY' AND error_message = ?""",
+                        (repo_id, _EMBEDDING_WARNING),
+                    )
+                    bg_conn.commit()
+                except Exception:
+                    logger.exception("Failed to clear embedding warning for repo %s", repo_id)
+
+            with _embedding_lock:
+                if job_key in _rerun_embeddings:
+                    _rerun_embeddings.discard(job_key)
+                    continue
+                _active_embeddings.discard(job_key)
+                break
     finally:
         if bg_conn is not None:
             bg_conn.close()
         with _embedding_lock:
             _active_embeddings.discard(job_key)
+            _rerun_embeddings.discard(job_key)
 
 
 def start_background_embeddings(repo_id: int) -> threading.Thread | None:
@@ -72,6 +106,7 @@ def start_background_embeddings(repo_id: int) -> threading.Thread | None:
     job_key = (str(db_path.resolve()), repo_id)
     with _embedding_lock:
         if job_key in _active_embeddings:
+            _rerun_embeddings.add(job_key)
             return None
         _active_embeddings.add(job_key)
 
@@ -361,6 +396,113 @@ def get_repo_dump(repo_id: int) -> dict:
         conn.close()
 
 
+def _resolve_wildcard_callee(
+    callee: str,
+    own_pkg: str | None,
+    wildcard_pkgs: list[str],
+    classes_by_id: set[str],
+) -> str:
+    if "#" not in callee:
+        return callee
+    cls_part, method_part = callee.split("#", 1)
+    if not cls_part or "." in cls_part:
+        return callee
+    if own_pkg and f"{own_pkg}.{cls_part}" in classes_by_id:
+        return f"{own_pkg}.{cls_part}#{method_part}"
+    matches = [
+        f"{pkg}.{cls_part}"
+        for pkg in dict.fromkeys(wildcard_pkgs)
+        if f"{pkg}.{cls_part}" in classes_by_id
+    ]
+    if len(matches) == 1:
+        return f"{matches[0]}#{method_part}"
+    return callee
+
+
+def _resolve_wildcard_call_edges(conn, repo_id: int) -> None:
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT from_file, to_module FROM imports WHERE repo_id = ? AND to_module LIKE '%.*'",
+        (repo_id,),
+    )
+    wildcards_by_file: dict[str, list[str]] = {}
+    for row in cursor.fetchall():
+        pkg = row["to_module"][:-2].strip()
+        if pkg:
+            wildcards_by_file.setdefault(row["from_file"], []).append(pkg)
+    if not wildcards_by_file:
+        return
+
+    cursor.execute(
+        """SELECT f.path, s.symbol_id
+           FROM symbols s
+           JOIN files f ON f.id = s.file_id
+           WHERE f.repo_id = ? AND s.kind = 'class' AND s.symbol_id IS NOT NULL
+           ORDER BY s.id""",
+        (repo_id,),
+    )
+    classes_by_id: set[str] = set()
+    file_package: dict[str, str] = {}
+    for row in cursor.fetchall():
+        sid = row["symbol_id"]
+        classes_by_id.add(sid)
+        if row["path"] not in file_package and "." in sid:
+            file_package[row["path"]] = sid.rsplit(".", 1)[0]
+
+    updated = False
+    cursor.execute(
+        """SELECT s.id, f.path, s.calls_json, s.raw_calls_json
+           FROM symbols s
+           JOIN files f ON f.id = s.file_id
+           WHERE f.repo_id = ? AND COALESCE(s.raw_calls_json, s.calls_json) IS NOT NULL""",
+        (repo_id,),
+    )
+    for row in cursor.fetchall():
+        path = row["path"]
+        wildcard_pkgs = wildcards_by_file.get(path)
+        if not wildcard_pkgs:
+            continue
+        raw_calls_str = row["raw_calls_json"] if row["raw_calls_json"] is not None else row["calls_json"]
+        raw_calls = json.loads(raw_calls_str)
+        own_pkg = file_package.get(path)
+        new_calls: list[str] = []
+        for callee in raw_calls:
+            resolved = _resolve_wildcard_callee(callee, own_pkg, wildcard_pkgs, classes_by_id)
+            if resolved not in new_calls:
+                new_calls.append(resolved)
+        new_calls_str = json.dumps(new_calls)
+        if new_calls_str != row["calls_json"]:
+            cursor.execute(
+                "UPDATE symbols SET calls_json = ? WHERE id = ?",
+                (new_calls_str, row["id"]),
+            )
+            updated = True
+
+    cursor.execute(
+        """SELECT ce.id, f.path, ce.callee, ce.raw_callee
+           FROM call_edges ce
+           JOIN files f ON f.id = ce.file_id
+           WHERE ce.repo_id = ?""",
+        (repo_id,),
+    )
+    for row in cursor.fetchall():
+        path = row["path"]
+        wildcard_pkgs = wildcards_by_file.get(path)
+        if not wildcard_pkgs:
+            continue
+        raw_callee = row["raw_callee"] if row["raw_callee"] is not None else row["callee"]
+        resolved = _resolve_wildcard_callee(raw_callee, file_package.get(path), wildcard_pkgs, classes_by_id)
+        if resolved != row["callee"]:
+            cursor.execute(
+                "UPDATE call_edges SET callee = ? WHERE id = ?",
+                (resolved, row["id"]),
+            )
+            updated = True
+
+    if updated:
+        conn.commit()
+
+
 def analyze_repo(url: str, repo_id: int | None = None) -> dict:
     clean_url = validate_github_url(url)
     
@@ -458,15 +600,15 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
                 calls_str = json.dumps(sym.calls) if sym.calls else None
 
                 cursor.execute(
-                    """INSERT INTO symbols (file_id, kind, name, start_line, end_line, source, symbol_id, enclosing_class, signature, fields_json, calls_json)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (file_id, sym.kind, sym.name, sym.start_line, sym.end_line, sym.source, sym.id, sym.enclosing_class, sym.signature, fields_str, calls_str),
+                    """INSERT INTO symbols (file_id, kind, name, start_line, end_line, source, symbol_id, enclosing_class, signature, fields_json, calls_json, raw_calls_json)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (file_id, sym.kind, sym.name, sym.start_line, sym.end_line, sym.source, sym.id, sym.enclosing_class, sym.signature, fields_str, calls_str, calls_str),
                 )
 
                 if sym.id and sym.calls:
                     cursor.executemany(
-                        "INSERT INTO call_edges (repo_id, file_id, caller, callee) VALUES (?, ?, ?, ?)",
-                        [(repo_id, file_id, sym.id, callee) for callee in sym.calls],
+                        "INSERT INTO call_edges (repo_id, file_id, caller, callee, raw_callee) VALUES (?, ?, ?, ?, ?)",
+                        [(repo_id, file_id, sym.id, callee, callee) for callee in sym.calls],
                     )
 
             for imp in analysis.imports:
@@ -486,6 +628,8 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
         total_files = processed + skipped
         if total_files == 0:
             raise EmptyRepoError("No parseable source files (Python, JavaScript, Java) found in this repo.")
+
+        _resolve_wildcard_call_edges(conn, repo_id)
 
         msg = f"Done. {processed} files parsed, {skipped} unchanged (skipped). Embeddings running in background."
         set_repo_status(

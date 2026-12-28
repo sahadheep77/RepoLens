@@ -548,3 +548,184 @@ class TestAnalyzeRepoLocking:
         status = analyzer.get_repo_status(url="https://github.com/org/ws-repo")
         assert status["status"] == "FAILED"
         assert status["files_processed"] == 0
+
+    def test_wildcard_imports_resolve_internal_java_callees_across_repo(self, isolated_db, tmp_path, monkeypatch):
+        repo_dir = tmp_path / "wildcard_repo"
+        (repo_dir / "app").mkdir(parents=True)
+        (repo_dir / "svc").mkdir(parents=True)
+        (repo_dir / "other").mkdir(parents=True)
+
+        (repo_dir / "app" / "OrderController.java").write_text(
+            "package com.example.app;\n"
+            "import com.example.svc.*;\n"
+            "import com.example.other.*;\n"
+            "import java.util.*;\n"
+            "public class OrderController {\n"
+            "    private OrderService service;\n"
+            "    private Shared dup;\n"
+            "    private LocalHelper local;\n"
+            "    private List<String> items;\n"
+            "    public void run() {\n"
+            "        service.checkout();\n"
+            "        dup.ping();\n"
+            "        local.help();\n"
+            "        items.size();\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (repo_dir / "app" / "LocalHelper.java").write_text(
+            "package com.example.app;\npublic class LocalHelper { public void help() {} }\n",
+            encoding="utf-8",
+        )
+        (repo_dir / "svc" / "Shared.java").write_text(
+            "package com.example.svc;\npublic class Shared { public void ping() {} }\n",
+            encoding="utf-8",
+        )
+        (repo_dir / "other" / "Shared.java").write_text(
+            "package com.example.other;\npublic class Shared { public void ping() {} }\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
+        monkeypatch.setattr(analyzer, "start_background_embeddings", lambda rid: None)
+
+        first = analyzer.analyze_repo("https://github.com/org/wildcard-repo")
+        rid = first["repo_id"]
+        dump1 = analyzer.get_repo_dump(rid)
+        callees1 = {e["callee"] for e in dump1["call_graph"]}
+        # Before OrderService.java exists, stays unqualified; same-package wins; ambiguous & JDK stay unqualified.
+        assert "OrderService#checkout" in callees1
+        assert "com.example.app.LocalHelper#help" in callees1
+        assert "Shared#ping" in callees1
+        assert "List#size" in callees1
+
+        # Adding OrderService.java on a re-run resolves the existing edge without re-parsing OrderController.java.
+        (repo_dir / "svc" / "OrderService.java").write_text(
+            "package com.example.svc;\npublic class OrderService { public void checkout() {} }\n",
+            encoding="utf-8",
+        )
+        second = analyzer.analyze_repo("https://github.com/org/wildcard-repo", repo_id=rid)
+        assert "4 unchanged (skipped)" in second["message"]
+
+        dump2 = analyzer.get_repo_dump(rid)
+        callees2 = {e["callee"] for e in dump2["call_graph"]}
+        assert "com.example.svc.OrderService#checkout" in callees2
+        assert "OrderService#checkout" not in callees2
+
+        ctrl_file = next(f for f in dump2["files"] if f["path"].endswith("OrderController.java"))
+        run_sym = next(s for s in ctrl_file["symbols"] if s["name"] == "run")
+        assert "com.example.svc.OrderService#checkout" in run_sym["calls"]
+        assert "com.example.app.LocalHelper#help" in run_sym["calls"]
+        assert "Shared#ping" in run_sym["calls"]
+        assert "List#size" in run_sym["calls"]
+
+    def test_moving_java_class_between_packages_updates_unchanged_caller(self, isolated_db, tmp_path, monkeypatch):
+        repo_dir = tmp_path / "move_pkg_repo"
+        (repo_dir / "app").mkdir(parents=True)
+        (repo_dir / "pkg1").mkdir(parents=True)
+        (repo_dir / "pkg2").mkdir(parents=True)
+
+        (repo_dir / "app" / "OrderController.java").write_text(
+            "package com.example.app;\n"
+            "import com.example.pkg1.*;\n"
+            "import com.example.pkg2.*;\n"
+            "public class OrderController {\n"
+            "    private OrderService service;\n"
+            "    public void run() { service.checkout(); }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (repo_dir / "pkg1" / "OrderService.java").write_text(
+            "package com.example.pkg1;\npublic class OrderService { public void checkout() {} }\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
+        monkeypatch.setattr(analyzer, "start_background_embeddings", lambda rid: None)
+
+        first = analyzer.analyze_repo("https://github.com/org/move-pkg-repo")
+        rid = first["repo_id"]
+        assert {e["callee"] for e in analyzer.get_repo_dump(rid)["call_graph"]} == {
+            "com.example.pkg1.OrderService#checkout"
+        }
+
+        # Move OrderService from pkg1 -> pkg2 while leaving OrderController.java untouched.
+        (repo_dir / "pkg1" / "OrderService.java").unlink()
+        (repo_dir / "pkg2" / "OrderService.java").write_text(
+            "package com.example.pkg2;\npublic class OrderService { public void checkout() {} }\n",
+            encoding="utf-8",
+        )
+        second = analyzer.analyze_repo("https://github.com/org/move-pkg-repo", repo_id=rid)
+        assert "1 unchanged (skipped)" in second["message"]
+
+        dump2 = analyzer.get_repo_dump(rid)
+        assert {e["callee"] for e in dump2["call_graph"]} == {
+            "com.example.pkg2.OrderService#checkout"
+        }
+        ctrl_file = next(f for f in dump2["files"] if f["path"].endswith("OrderController.java"))
+        run_sym = next(s for s in ctrl_file["symbols"] if s["name"] == "run")
+        assert run_sym["calls"] == ["com.example.pkg2.OrderService#checkout"]
+
+        # Delete OrderService completely: edge reverts to unqualified instead of keeping stale pkg2.
+        (repo_dir / "pkg2" / "OrderService.java").unlink()
+        analyzer.analyze_repo("https://github.com/org/move-pkg-repo", repo_id=rid)
+        dump3 = analyzer.get_repo_dump(rid)
+        assert {e["callee"] for e in dump3["call_graph"]} == {"OrderService#checkout"}
+        ctrl_file3 = next(f for f in dump3["files"] if f["path"].endswith("OrderController.java"))
+        run_sym3 = next(s for s in ctrl_file3["symbols"] if s["name"] == "run")
+        assert run_sym3["calls"] == ["OrderService#checkout"]
+
+    def test_overlapping_reindex_reruns_background_embeddings_for_new_symbols(self, isolated_db, tmp_path, monkeypatch):
+        import threading
+
+        repo_dir = tmp_path / "overlap_embed_repo"
+        repo_dir.mkdir()
+        (repo_dir / "a.py").write_text("def first():\n    return 1\n", encoding="utf-8")
+
+        pass1_started = threading.Event()
+        release_pass1 = threading.Event()
+        calls = 0
+        seen_symbol_names: list[set[str]] = []
+        threads = []
+        real_start = analyzer.start_background_embeddings
+
+        def capture_start(rid):
+            t = real_start(rid)
+            if t is not None:
+                threads.append(t)
+            return t
+
+        def tracking_embed(conn, repo_id, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                pass1_started.set()
+                release_pass1.wait(timeout=5)
+            rows = conn.execute(
+                """SELECT s.name FROM symbols s
+                   JOIN files f ON f.id = s.file_id
+                   WHERE f.repo_id = ?""",
+                (repo_id,),
+            ).fetchall()
+            seen_symbol_names.append({r["name"] for r in rows})
+            return len(rows)
+
+        monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
+        monkeypatch.setattr(analyzer, "start_background_embeddings", capture_start)
+        monkeypatch.setattr(analyzer.embedder, "embed_symbols", tracking_embed)
+
+        first = analyzer.analyze_repo("https://github.com/org/overlap-embed-repo")
+        rid = first["repo_id"]
+        assert pass1_started.wait(timeout=5)
+
+        # Reindex while pass 1 is still active, adding a new symbol.
+        (repo_dir / "b.py").write_text("def second():\n    return 2\n", encoding="utf-8")
+        analyzer.analyze_repo("https://github.com/org/overlap-embed-repo", repo_id=rid)
+        assert len(threads) == 1  # No overlapping second thread spawned.
+
+        release_pass1.set()
+        threads[0].join(timeout=5)
+        assert not threads[0].is_alive()
+        assert calls == 2
+        assert "second" in seen_symbol_names[1]
