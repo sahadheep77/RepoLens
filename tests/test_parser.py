@@ -82,6 +82,34 @@ public class OrderService {
         assert "com.example.repository.OrderRepository#findById" in run_sym.calls
         assert "com.example.service.OrderService#helper" in run_sym.calls
 
+    def test_java_param_and_local_var_call_resolution(self):
+        source = """\
+package com.example.service;
+import com.example.model.Order;
+import com.example.model.Pet;
+import com.example.repository.OrderRepository;
+
+public class OrderService {
+    private final OrderRepository repo;
+
+    public void run(Order order, OrderRepository altRepo) {
+        Order local = order;
+        local.getId();
+        altRepo.findById(1L);
+        this.repo.save(local);
+        for (Pet pet : pets) {
+            pet.getName();
+        }
+    }
+}
+"""
+        symbols, _ = _parse_java(source)
+        run_sym = next(s for s in symbols if s.kind == "method" and s.name == "run")
+        assert "com.example.model.Order#getId" in run_sym.calls
+        assert "com.example.repository.OrderRepository#findById" in run_sym.calls
+        assert "com.example.repository.OrderRepository#save" in run_sym.calls
+        assert "com.example.model.Pet#getName" in run_sym.calls
+
 
 class TestPythonParsing:
 
