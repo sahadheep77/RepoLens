@@ -146,8 +146,69 @@ class TestGlobalExceptionHandlers:
 
         monkeypatch.setattr(utils, "_run_git", fake_run_git)
 
-        with pytest.raises(GitCloneError, match="Git pull failed"):
+        with pytest.raises(GitCloneError, match="Git pull failed") as exc_info:
             utils.clone_repo("https://github.com/org/sample")
+        assert "network error" not in str(exc_info.value)
+
+    def test_git_errors_do_not_expose_paths_or_raw_stderr(self, tmp_path, monkeypatch):
+        import subprocess
+        from app import utils
+        from app.exceptions import GitCloneError
+
+        monkeypatch.setattr(utils, "REPOS_DIR", tmp_path)
+        repo_dir = tmp_path / "org__bad"
+        (repo_dir / ".git").mkdir(parents=True)
+
+        monkeypatch.setattr(
+            utils,
+            "_run_git",
+            lambda args, *, timeout, cwd=None: subprocess.CompletedProcess(
+                ["git", *args], 128, "", f"fatal: not a git repository: {repo_dir}"
+            ),
+        )
+        with pytest.raises(GitCloneError) as exc_info:
+            utils.clone_repo("https://github.com/org/bad")
+        assert str(repo_dir) not in str(exc_info.value)
+        assert str(exc_info.value) == "Invalid local git repository."
+
+        monkeypatch.setattr(
+            utils,
+            "_run_git",
+            lambda args, *, timeout, cwd=None: subprocess.CompletedProcess(
+                ["git", *args], 128, "", "fatal: internal proxy http://secret-host:3128 refused"
+            ),
+        )
+        with pytest.raises(GitCloneError) as exc_info:
+            utils.clone_repo("https://github.com/org/fresh")
+        assert "secret-host" not in str(exc_info.value)
+        assert str(exc_info.value) == "Git clone failed."
+
+    def test_unhandled_500_returns_generic_detail(self, tmp_path, monkeypatch):
+        from fastapi.testclient import TestClient
+        from app import analyzer, database
+        from app.exceptions import RepoLensError
+        from app.main import app
+
+        monkeypatch.setattr(database, "DB_PATH", tmp_path / "test_500.db")
+        monkeypatch.setattr(database, "_initialized", False)
+        database.init_db()
+        safe_client = TestClient(app, raise_server_exceptions=False)
+
+        def boom_domain(repo_id):
+            raise RepoLensError("secret sqlite table path C:\\private\\repolens.db")
+
+        monkeypatch.setattr(analyzer, "get_repo_structure", boom_domain)
+        res = safe_client.get("/repos/1/structure")
+        assert res.status_code == 500
+        assert res.json() == {"detail": "Internal server error."}
+
+        def boom_unexpected(repo_id):
+            raise RuntimeError("secret stack detail")
+
+        monkeypatch.setattr(analyzer, "get_repo_structure", boom_unexpected)
+        res2 = safe_client.get("/repos/1/structure")
+        assert res2.status_code == 500
+        assert res2.json() == {"detail": "Internal server error."}
 
     def test_repo_limit_exceeded_returns_413(self, client, monkeypatch):
         from app import analyzer

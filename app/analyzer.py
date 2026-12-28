@@ -1,12 +1,32 @@
 import json
+import logging
 from pathlib import Path
 
 from app.exceptions import (
     EmptyRepoError,
+    EmbeddingsNotFoundError,
+    GitCloneError,
     InvalidRepoUrlError,
+    RepoLimitExceededError,
     RepoNotFoundError,
     RepoNotReadyError,
 )
+
+logger = logging.getLogger(__name__)
+_PUBLIC_DOMAIN_ERRORS = (
+    InvalidRepoUrlError,
+    GitCloneError,
+    EmptyRepoError,
+    RepoLimitExceededError,
+    RepoNotFoundError,
+    EmbeddingsNotFoundError,
+)
+
+
+def _public_error_message(exc: Exception) -> str:
+    if isinstance(exc, _PUBLIC_DOMAIN_ERRORS):
+        return str(exc)
+    return "Analysis failed due to an internal error."
 from app import database, embedder
 from app.parser import parse_file
 from app.graph import build_graph, rank_files
@@ -422,8 +442,8 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
             embedder.embed_symbols(conn, repo_id, on_progress=_on_embed_progress)
         except Exception as e:
             conn.rollback()
-            embedding_warning = f"Embeddings skipped: {e}"
-            print(f"[EMBED] Warning for repo {repo_id}: {e}")
+            logger.exception("Embedding generation failed for repo %s", repo_id)
+            embedding_warning = "Embeddings skipped due to an internal error."
 
         msg = f"Done. {processed} files parsed, {skipped} unchanged (skipped)."
         if embedding_warning:
@@ -446,7 +466,8 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
         }
     except Exception as e:
         conn.rollback()
-        set_repo_status(repo_id, "FAILED", progress=0, error_message=str(e), conn=conn)
+        logger.exception("Repository analysis failed for repo %s", repo_id)
+        set_repo_status(repo_id, "FAILED", progress=0, error_message=_public_error_message(e), conn=conn)
         raise
     finally:
         conn.close()

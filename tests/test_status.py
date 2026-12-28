@@ -261,7 +261,8 @@ class TestAnalyzeRepoLocking:
 
         status = analyzer.get_repo_status(url="https://github.com/org/broken-repo")
         assert status["status"] == "FAILED"
-        assert "parse boom" in status["error_message"]
+        assert status["error_message"] == "Analysis failed due to an internal error."
+        assert "parse boom" not in status["error_message"]
 
     def test_embedding_failure_rolls_back_uncommitted_and_still_marks_ready(self, isolated_db, tmp_path, monkeypatch):
         repo_dir = tmp_path / "embed_warn_repo"
@@ -281,13 +282,15 @@ class TestAnalyzeRepoLocking:
 
         result = analyzer.analyze_repo("https://github.com/org/embed-warn-repo")
         assert result["status"] == "READY"
-        assert "Embeddings skipped" in result["message"]
+        assert "Embeddings skipped due to an internal error." in result["message"]
+        assert "embedding boom" not in result["message"]
 
         status = analyzer.get_repo_status(repo_id=result["repo_id"])
         assert status["status"] == "READY"
         assert status["progress"] == 100
         assert status["files_processed"] == 1
-        assert "embedding boom" in status["error_message"]
+        assert status["error_message"] == "Embeddings skipped due to an internal error."
+        assert "embedding boom" not in status["error_message"]
 
         dump = analyzer.get_repo_dump(result["repo_id"])
         assert [f["path"] for f in dump["files"]] == ["main.py"]

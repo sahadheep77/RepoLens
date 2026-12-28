@@ -1,4 +1,5 @@
 import hashlib
+import logging
 import os
 import shutil
 import signal
@@ -6,6 +7,8 @@ import subprocess
 from pathlib import Path
 
 from app.exceptions import GitCloneError, InvalidRepoUrlError, RepoLimitExceededError
+
+logger = logging.getLogger(__name__)
 
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 os.environ.setdefault("GIT_TERMINAL_PROMPT", "0")
@@ -136,12 +139,14 @@ def clone_repo(url: str) -> Path:
                 f"Git pull timed out after {GIT_PULL_TIMEOUT_SECONDS}s for {url}"
             ) from e
         except OSError as e:
-            raise GitCloneError(f"Git pull failed: {e}") from e
+            logger.exception("Git pull OS error for %s", url)
+            raise GitCloneError("Git pull failed.") from e
         if result.returncode != 0:
             safe_msg = (result.stderr or result.stdout or "").strip().encode("ascii", errors="replace").decode("ascii")
+            logger.error("Git pull failed for %s: %s", url, safe_msg)
             if "not a git repository" in safe_msg.lower():
-                raise GitCloneError(f"Invalid local git repository at {clone_path}")
-            raise GitCloneError(f"Git pull failed: {safe_msg}")
+                raise GitCloneError("Invalid local git repository.")
+            raise GitCloneError("Git pull failed.")
         print(f"[GIT] Pulled latest: {clone_path}")
     else:
         if clone_path.exists():
@@ -160,14 +165,16 @@ def clone_repo(url: str) -> Path:
         except OSError as e:
             if is_within_root(clone_path, REPOS_DIR):
                 shutil.rmtree(clone_path, ignore_errors=True)
-            raise GitCloneError(f"Git clone failed: {e}") from e
+            logger.exception("Git clone OS error for %s", url)
+            raise GitCloneError("Git clone failed.") from e
         if result.returncode != 0:
             if is_within_root(clone_path, REPOS_DIR):
                 shutil.rmtree(clone_path, ignore_errors=True)
             safe_msg = (result.stderr or result.stdout or "").strip().encode("ascii", errors="replace").decode("ascii")
+            logger.error("Git clone failed for %s: %s", url, safe_msg)
             if "not found" in safe_msg.lower() or "repository" in safe_msg.lower():
                 raise GitCloneError(f"Repo not found or is private: {url}")
-            raise GitCloneError(f"Git clone failed: {safe_msg}")
+            raise GitCloneError("Git clone failed.")
         print(f"[GIT] Cloned {url} -> {clone_path}")
 
     repo_size = _dir_size_bytes(clone_path)
