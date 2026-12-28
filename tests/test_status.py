@@ -291,3 +291,66 @@ class TestAnalyzeRepoLocking:
         dump = analyzer.get_repo_dump(first["repo_id"])
         assert len(dump["call_graph"]) == 1
         assert dump["call_graph"][0]["caller"] == "com.example.OrderService#checkout()"
+
+    def test_rerun_prunes_deleted_renamed_and_emptied_files(self, isolated_db, tmp_path, monkeypatch):
+        repo_dir = tmp_path / "prune_repo"
+        repo_dir.mkdir()
+        (repo_dir / "A.java").write_text(
+            "package p; class A { void run() { go(); } void go() {} }\n", encoding="utf-8"
+        )
+        (repo_dir / "B.java").write_text(
+            "package p; class B { void hi() {} }\n", encoding="utf-8"
+        )
+        (repo_dir / "C.java").write_text(
+            "package p; class C { void yo() {} }\n", encoding="utf-8"
+        )
+
+        monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
+        monkeypatch.setattr(analyzer.embedder, "embed_symbols", lambda conn, repo_id: 0)
+
+        first = analyzer.analyze_repo("https://github.com/org/prune-repo")
+        rid = first["repo_id"]
+        assert len(analyzer.get_repo_dump(rid)["call_graph"]) == 1
+
+        (repo_dir / "A.java").unlink()
+        (repo_dir / "B.java").rename(repo_dir / "B2.java")
+        (repo_dir / "C.java").write_text("  ", encoding="utf-8")
+
+        analyzer.analyze_repo("https://github.com/org/prune-repo", repo_id=rid)
+        dump = analyzer.get_repo_dump(rid)
+        assert [f["path"] for f in dump["files"]] == ["B2.java"]
+        assert dump["call_graph"] == []
+
+    def test_interrupted_parse_preserves_call_edges_for_committed_files(self, isolated_db, tmp_path, monkeypatch):
+        repo_dir = tmp_path / "crash_repo"
+        repo_dir.mkdir()
+        (repo_dir / "A.java").write_text(
+            "package p; class A { void run() { go(); } void go() {} }\n", encoding="utf-8"
+        )
+        (repo_dir / "B.java").write_text(
+            "package p; class B { void hi() { bye(); } void bye() {} }\n", encoding="utf-8"
+        )
+
+        real_parse = analyzer.parse_file
+        state = {"crash_on_b": True}
+
+        def flaky_parse(file_path, repo_root):
+            if state["crash_on_b"] and file_path.name == "B.java":
+                raise RuntimeError("simulated mid-parse crash")
+            return real_parse(file_path, repo_root)
+
+        monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
+        monkeypatch.setattr(analyzer, "parse_file", flaky_parse)
+        monkeypatch.setattr(analyzer.embedder, "embed_symbols", lambda conn, repo_id: 0)
+
+        with pytest.raises(RuntimeError, match="simulated mid-parse crash"):
+            analyzer.analyze_repo("https://github.com/org/crash-repo")
+
+        state["crash_on_b"] = False
+        second = analyzer.analyze_repo("https://github.com/org/crash-repo")
+        assert "1 unchanged (skipped)" in second["message"]
+
+        dump = analyzer.get_repo_dump(second["repo_id"])
+        callers = {e["caller"] for e in dump["call_graph"]}
+        assert "p.A#run()" in callers
+        assert "p.B#hi()" in callers

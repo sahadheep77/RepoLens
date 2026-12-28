@@ -272,10 +272,25 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
         source_files = walk_source_files(clone_path)
         if not source_files:
             raise EmptyRepoError("No supported source files (Python, JavaScript, Java) found in this repo.")
+        current_paths = {str(p.relative_to(clone_path)) for p,_ in source_files}
+        cursor.execute("SELECT id, path FROM files WHERE repo_id = ?", (repo_id,))
+        stale_files = []
+        for r in cursor.fetchall():
+            if r["path"] not in current_paths:
+                stale_files.append((r["id"],r["path"]))
+        for f_id, f_path in stale_files:
+            cursor.execute("DELETE FROM symbols WHERE file_id = ?", (f_id,))
+            cursor.execute("DELETE FROM call_edges WHERE file_id = ?", (f_id,))
+            cursor.execute(
+                "DELETE FROM imports WHERE repo_id = ? AND from_file = ?",
+                (repo_id, f_path),
+            )
+            cursor.execute("DELETE FROM files WHERE id = ?", (f_id,))
+        if stale_files:
+            conn.commit()
 
         processed = 0
         skipped = 0
-        collected_call_edges: list[tuple[int, str, str]] = []
 
         total_source_count = len(source_files)
 
@@ -295,8 +310,14 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
 
             analysis = parse_file(file_path, clone_path)
             if analysis is None:
+                if existing:
+                    cursor.execute(
+                        "DELETE FROM imports WHERE repo_id = ? AND from_file = ?",
+                        (repo_id, rel_path),
+                    )
+                    cursor.execute("DELETE FROM files WHERE id = ?", (existing["id"],))
+                    conn.commit()
                 continue
-
             if existing:
                 file_id = existing["id"]
                 cursor.execute(
@@ -327,8 +348,10 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
                 )
 
                 if sym.id and sym.calls:
-                    for callee in sym.calls:
-                        collected_call_edges.append((file_id, sym.id, callee))
+                    cursor.executemany(
+                        "INSERT INTO call_edges (repo_id, file_id, caller, callee) VALUES (?, ?, ?, ?)",
+                        [(repo_id, file_id, sym.id, callee) for callee in sym.calls],
+                    )
 
             for imp in analysis.imports:
                 cursor.execute(
@@ -343,13 +366,6 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
             if idx % 10 == 0:
                 cur_progress = 35 + int((idx / max(1, total_source_count)) * 35)
                 set_repo_status(repo_id, "PARSING", progress=cur_progress, files_processed=processed + skipped, conn=conn)
-
-        if collected_call_edges:
-            cursor.executemany(
-                "INSERT INTO call_edges (repo_id, file_id, caller, callee) VALUES (?, ?, ?, ?)",
-                [(repo_id, f_id, caller, callee) for f_id, caller, callee in collected_call_edges],
-            )
-            conn.commit()
 
         set_repo_status(repo_id, "INDEXING", progress=85, files_processed=processed + skipped, conn=conn)
         embedder.embed_symbols(conn, repo_id)

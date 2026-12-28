@@ -35,7 +35,10 @@ def clone_repo(url: str) -> Path:
         try:
             # GitPython library
             repo = git.Repo(clone_path) 
-            repo.remotes.origin.pull(kill_after_timeout=30)
+            if os.name == "nt":
+                repo.remotes.origin.pull()
+            else:
+                repo.remotes.origin.pull(kill_after_timeout=30)
             print(f"[GIT] Pulled latest: {clone_path}")
         except Exception as e:
             safe_msg = str(e).encode("ascii", errors="replace").decode("ascii")
@@ -45,7 +48,10 @@ def clone_repo(url: str) -> Path:
             shutil.rmtree(clone_path,ignore_errors = True)
         try:
             # GitPython library
-            git.Repo.clone_from(url, clone_path, depth=1,kill_after_timeout=60)
+            if os.name == "nt":
+                git.Repo.clone_from(url, clone_path, depth=1)
+            else:
+                git.Repo.clone_from(url, clone_path, depth=1, kill_after_timeout=60)
             print(f"[GIT] Cloned {url} -> {clone_path}")
         except git.GitCommandError as e:
             shutil.rmtree(clone_path,ignore_errors = True)

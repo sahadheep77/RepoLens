@@ -17,12 +17,14 @@ def build_graph(files_with_imports: list[tuple[str, list[str]]]) -> nx.DiGraph:
 
     return graph
 
+    
+
 
 def _build_path_lookup(all_paths: set[str]) -> dict[str, str]:
     lookup: dict[str, str] = {}
     for path in all_paths:
         no_ext = path.replace("\\", "/")
-        if no_ext.endswith(".py") or no_ext.endswith(".js"):
+        if no_ext.endswith((".py", ".js", ".java")):
             no_ext = no_ext.rsplit(".", 1)[0]
 
         lookup[no_ext] = path

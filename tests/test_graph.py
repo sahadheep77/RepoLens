@@ -95,3 +95,14 @@ class TestPathLookup:
         lookup = _build_path_lookup(paths)
         resolved = _resolve_module("numpy", "main.py", lookup)
         assert resolved is None
+
+    def test_java_import_resolves_edge(self):
+        data = [
+            ("src/main/java/com/example/OrderController.java", ["com.example.OrderService"]),
+            ("src/main/java/com/example/OrderService.java", []),
+        ]
+        graph = build_graph(data)
+        assert graph.has_edge(
+            "src/main/java/com/example/OrderController.java",
+            "src/main/java/com/example/OrderService.java",
+        )
