@@ -27,7 +27,7 @@ def _public_error_message(exc: Exception) -> str:
     if isinstance(exc, _PUBLIC_DOMAIN_ERRORS):
         return str(exc)
     return "Analysis failed due to an internal error."
-from app import database, embedder
+from app import database, embedder, parser
 from app.parser import parse_file
 from app.graph import build_graph, rank_files
 from app.utils import clone_repo, walk_source_files, hash_file
@@ -362,12 +362,16 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
             new_hash = hash_file(file_path, root=clone_path)
 
             cursor.execute(
-                "SELECT id, file_hash FROM files WHERE repo_id = ? AND path = ?",
+                "SELECT id, file_hash, parser_version FROM files WHERE repo_id = ? AND path = ?",
                 (repo_id, rel_path),
             )
             existing = cursor.fetchone()
 
-            if existing and existing["file_hash"] == new_hash:
+            if (
+                existing
+                and existing["file_hash"] == new_hash
+                and existing["parser_version"] == parser.PARSER_VERSION
+            ):
                 skipped += 1
                 continue
 
@@ -384,8 +388,8 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
             if existing:
                 file_id = existing["id"]
                 cursor.execute(
-                    "UPDATE files SET file_hash = ? WHERE id = ?",
-                    (new_hash, file_id),
+                    "UPDATE files SET file_hash = ?, parser_version = ? WHERE id = ?",
+                    (new_hash, parser.PARSER_VERSION, file_id),
                 )
                 cursor.execute("DELETE FROM symbols WHERE file_id = ?", (file_id,))
                 cursor.execute("DELETE FROM call_edges WHERE file_id = ?", (file_id,))
@@ -395,8 +399,8 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
                 )
             else:
                 cursor.execute(
-                    "INSERT INTO files (repo_id, path, language, file_hash) VALUES (?, ?, ?, ?)",
-                    (repo_id, rel_path, language, new_hash),
+                    "INSERT INTO files (repo_id, path, language, file_hash, parser_version) VALUES (?, ?, ?, ?, ?)",
+                    (repo_id, rel_path, language, new_hash, parser.PARSER_VERSION),
                 )
                 file_id = cursor.lastrowid
             

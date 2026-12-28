@@ -48,14 +48,17 @@ def init_db(conn: sqlite3.Connection | None = None) -> None:
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS files (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            repo_id     INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
-            path        TEXT    NOT NULL,
-            language    TEXT    NOT NULL,
-            file_hash   TEXT    NOT NULL,
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            repo_id        INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+            path           TEXT    NOT NULL,
+            language       TEXT    NOT NULL,
+            file_hash      TEXT    NOT NULL,
+            parser_version TEXT,
             UNIQUE(repo_id, path)
         )
     """)
+
+    _add_column_if_missing(cursor, "files", "parser_version TEXT")
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS symbols (

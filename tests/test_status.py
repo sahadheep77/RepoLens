@@ -407,3 +407,38 @@ class TestAnalyzeRepoLocking:
         assert len(winners) == 1
         assert len(losers) == 5
         assert {r["id"] for r, _ in results} == {winners[0]["id"]}
+
+    def test_rerun_reparses_when_parser_version_changes_or_missing(self, isolated_db, tmp_path, monkeypatch):
+        from app import database, parser
+
+        repo_dir = tmp_path / "version_repo"
+        repo_dir.mkdir()
+        (repo_dir / "app.py").write_text("def hello():\n    return 1\n", encoding="utf-8")
+
+        monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
+        monkeypatch.setattr(analyzer.embedder, "embed_symbols", lambda conn, repo_id, **kwargs: 0)
+
+        first = analyzer.analyze_repo("https://github.com/org/version-repo")
+        assert "1 files parsed, 0 unchanged" in first["message"]
+
+        second = analyzer.analyze_repo("https://github.com/org/version-repo", repo_id=first["repo_id"])
+        assert "0 files parsed, 1 unchanged" in second["message"]
+
+        monkeypatch.setattr(parser, "PARSER_VERSION", "999")
+        third = analyzer.analyze_repo("https://github.com/org/version-repo", repo_id=first["repo_id"])
+        assert "1 files parsed, 0 unchanged" in third["message"]
+
+        conn = database.get_connection()
+        try:
+            stored = conn.execute(
+                "SELECT parser_version FROM files WHERE repo_id = ?", (first["repo_id"],)
+            ).fetchone()["parser_version"]
+            assert stored == "999"
+
+            conn.execute("UPDATE files SET parser_version = NULL WHERE repo_id = ?", (first["repo_id"],))
+            conn.commit()
+        finally:
+            conn.close()
+
+        fourth = analyzer.analyze_repo("https://github.com/org/version-repo", repo_id=first["repo_id"])
+        assert "1 files parsed, 0 unchanged" in fourth["message"]
