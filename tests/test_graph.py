@@ -106,3 +106,27 @@ class TestPathLookup:
             "src/main/java/com/example/OrderController.java",
             "src/main/java/com/example/OrderService.java",
         )
+
+    def test_external_dotted_import_does_not_match_same_basename(self):
+        paths = {"src/requests/exceptions.py", "tests/testserver/server.py"}
+        lookup = _build_path_lookup(paths)
+        assert _resolve_module("urllib3.exceptions", "src/requests/adapters.py", lookup) is None
+        assert _resolve_module("http.server", "tests/conftest.py", lookup) is None
+
+    def test_qualified_import_beats_basename_collision(self):
+        paths = {"src/requests/compat.py", "tests/compat.py"}
+        lookup = _build_path_lookup(paths)
+        assert _resolve_module("requests.compat", "tests/test_requests.py", lookup) == "src/requests/compat.py"
+
+    def test_relative_import_uses_from_path_directory(self):
+        paths = {"src/auth/utils.js", "src/payments/utils.js", "src/shared/format.js"}
+        lookup = _build_path_lookup(paths)
+        assert _resolve_module("./utils", "src/auth/service.js", lookup) == "src/auth/utils.js"
+        assert _resolve_module("./utils", "src/payments/charge.js", lookup) == "src/payments/utils.js"
+        assert _resolve_module("../shared/format", "src/auth/service.js", lookup) == "src/shared/format.js"
+
+    def test_ambiguous_bare_import_prefers_same_dir_else_none(self):
+        paths = {"auth/utils.py", "payments/utils.py"}
+        lookup = _build_path_lookup(paths)
+        assert _resolve_module("utils", "auth/service.py", lookup) == "auth/utils.py"
+        assert _resolve_module("utils", "other/main.py", lookup) is None
