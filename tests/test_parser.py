@@ -61,6 +61,27 @@ public class OrderService {
         assert len(method_sym.calls) >= 1
         assert any("OrderRepository#findById" in c for c in method_sym.calls)
 
+    def test_java_this_field_call_resolution(self):
+        source = """\
+package com.example.service;
+import com.example.repository.OrderRepository;
+
+public class OrderService {
+    private final OrderRepository orderRepository;
+
+    public void run(Long id) {
+        this.orderRepository.findById(id);
+        this.helper();
+    }
+
+    private void helper() {}
+}
+"""
+        symbols, _ = _parse_java(source)
+        run_sym = next(s for s in symbols if s.kind == "method" and s.name == "run")
+        assert "com.example.repository.OrderRepository#findById" in run_sym.calls
+        assert "com.example.service.OrderService#helper" in run_sym.calls
+
 
 class TestPythonParsing:
 

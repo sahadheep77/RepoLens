@@ -318,12 +318,13 @@ def _parse_java(source: str) -> tuple[list[Symbol], list[str]]:
                                     obj_node = node.child_by_field_name("object")
                                     obj_name = _node_text(obj_node, source_bytes) if obj_node else ""
 
+                                    lookup_name = obj_name.removeprefix("this.")
                                     target_class = ""
-                                    if obj_name in field_types:
-                                        raw_type = field_types[obj_name]
+                                    if lookup_name in field_types:
+                                        raw_type = field_types[lookup_name]
                                         target_class = import_map.get(raw_type, f"{package_name}.{raw_type}" if package_name else raw_type)
-                                    elif obj_name in import_map:
-                                        target_class = import_map[obj_name]
+                                    elif lookup_name in import_map:
+                                        target_class = import_map[lookup_name]
                                     elif obj_name == "this" or not obj_name:
                                         target_class = full_class_id
                                     else:
