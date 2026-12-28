@@ -1,9 +1,11 @@
 import os
 import sqlite3
+import threading
 from pathlib import Path
 
 DB_PATH = Path(os.environ.get("REPOLENS_DB_PATH", str(Path(__file__).parent.parent / "repolens.db")))
 _initialized = False
+_init_lock = threading.Lock()
 
 
 def _add_column_if_missing(cursor: sqlite3.Cursor, table: str, col_def: str) -> None:
@@ -120,6 +122,8 @@ def get_connection() -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     if not _initialized:
-        _initialized = True
-        init_db(conn=conn)
+        with _init_lock:
+            if not _initialized:
+                init_db(conn=conn)
+                _initialized = True
     return conn
