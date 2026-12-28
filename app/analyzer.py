@@ -333,8 +333,6 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
 
         set_repo_status(repo_id, "PARSING", progress=35, conn=conn)
         source_files = walk_source_files(clone_path)
-        if not source_files:
-            raise EmptyRepoError("No supported source files (Python, JavaScript, Java) found in this repo.")
         current_paths = {str(p.relative_to(clone_path)) for p,_ in source_files}
         cursor.execute("SELECT id, path FROM files WHERE repo_id = ?", (repo_id,))
         stale_files = []
@@ -351,6 +349,9 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
             cursor.execute("DELETE FROM files WHERE id = ?", (f_id,))
         if stale_files:
             conn.commit()
+
+        if not source_files:
+            raise EmptyRepoError("No supported source files (Python, JavaScript, Java) found in this repo.")
 
         processed = 0
         skipped = 0
@@ -435,6 +436,8 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
                 set_repo_status(repo_id, "PARSING", progress=cur_progress, files_processed=processed + skipped, conn=conn)
 
         total_files = processed + skipped
+        if total_files == 0:
+            raise EmptyRepoError("No parseable source files (Python, JavaScript, Java) found in this repo.")
         set_repo_status(repo_id, "INDEXING", progress=85, files_processed=total_files, conn=conn)
 
         def _on_embed_progress(done: int, total: int) -> None:
@@ -471,7 +474,14 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
     except Exception as e:
         conn.rollback()
         logger.exception("Repository analysis failed for repo %s", repo_id)
-        set_repo_status(repo_id, "FAILED", progress=0, error_message=_public_error_message(e), conn=conn)
+        set_repo_status(
+            repo_id,
+            "FAILED",
+            progress=0,
+            error_message=_public_error_message(e),
+            files_processed=0 if isinstance(e, EmptyRepoError) else None,
+            conn=conn,
+        )
         raise
     finally:
         conn.close()

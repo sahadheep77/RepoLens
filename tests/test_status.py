@@ -442,3 +442,47 @@ class TestAnalyzeRepoLocking:
 
         fourth = analyzer.analyze_repo("https://github.com/org/version-repo", repo_id=first["repo_id"])
         assert "1 files parsed, 0 unchanged" in fourth["message"]
+
+    def test_empty_repo_and_deleted_all_files_prune_stale_and_fail(self, isolated_db, tmp_path, monkeypatch):
+        from app.exceptions import EmptyRepoError
+
+        repo_dir = tmp_path / "empty_transition_repo"
+        repo_dir.mkdir()
+        (repo_dir / "README.md").write_text("# empty\n", encoding="utf-8")
+        monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
+        monkeypatch.setattr(analyzer.embedder, "embed_symbols", lambda conn, repo_id, **kwargs: 0)
+
+        with pytest.raises(EmptyRepoError, match="No supported source files"):
+            analyzer.analyze_repo("https://github.com/org/empty-repo")
+        status = analyzer.get_repo_status(url="https://github.com/org/empty-repo")
+        assert status["status"] == "FAILED"
+        assert status["files_processed"] == 0
+
+        # Now index a repo with one file, then delete it and re-run.
+        (repo_dir / "A.java").write_text("package p; class A { void run() { go(); } void go() {} }\n", encoding="utf-8")
+        first = analyzer.analyze_repo("https://github.com/org/empty-transition")
+        rid = first["repo_id"]
+        assert len(analyzer.get_repo_structure(rid)["files"]) == 1
+
+        (repo_dir / "A.java").unlink()
+        with pytest.raises(EmptyRepoError, match="No supported source files"):
+            analyzer.analyze_repo("https://github.com/org/empty-transition", repo_id=rid)
+        status = analyzer.get_repo_status(repo_id=rid)
+        assert status["status"] == "FAILED"
+        assert status["files_processed"] == 0
+        assert analyzer.get_repo_structure(rid)["files"] == []
+
+    def test_whitespace_only_repo_fails_instead_of_ready(self, isolated_db, tmp_path, monkeypatch):
+        from app.exceptions import EmptyRepoError
+
+        repo_dir = tmp_path / "ws_repo"
+        repo_dir.mkdir()
+        (repo_dir / "blank.py").write_text("   \n\t ", encoding="utf-8")
+        monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
+        monkeypatch.setattr(analyzer.embedder, "embed_symbols", lambda conn, repo_id, **kwargs: 0)
+
+        with pytest.raises(EmptyRepoError, match="No parseable source files"):
+            analyzer.analyze_repo("https://github.com/org/ws-repo")
+        status = analyzer.get_repo_status(url="https://github.com/org/ws-repo")
+        assert status["status"] == "FAILED"
+        assert status["files_processed"] == 0
