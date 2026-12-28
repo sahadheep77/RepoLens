@@ -1,5 +1,6 @@
 import json
 import logging
+import threading
 from pathlib import Path
 
 from app.exceptions import (
@@ -35,6 +36,53 @@ from datetime import datetime, timezone
 ACTIVE_STATUSES = {"PENDING", "CLONING", "PARSING", "INDEXING"}
 VALID_STATUSES = ACTIVE_STATUSES | {"READY", "FAILED"}
 STALE_JOB_MINUTES = 15
+_active_embeddings: set[tuple[str, int]] = set()
+_embedding_lock = threading.Lock()
+
+
+def _run_embeddings_safely(repo_id: int, db_path: Path, job_key: tuple[str, int]) -> None:
+    bg_conn = None
+    try:
+        bg_conn = database.get_connection(db_path=db_path)
+        embedder.embed_symbols(bg_conn, repo_id)
+    except Exception:
+        if bg_conn is not None:
+            bg_conn.rollback()
+        logger.exception("Background embedding generation failed for repo %s", repo_id)
+        if bg_conn is not None:
+            try:
+                bg_conn.execute(
+                    """UPDATE repos
+                       SET error_message = ?, updated_at = datetime('now')
+                       WHERE id = ? AND status = 'READY'""",
+                    ("Embeddings skipped due to an internal error.", repo_id),
+                )
+                bg_conn.commit()
+            except Exception:
+                logger.exception("Failed to record embedding warning for repo %s", repo_id)
+    finally:
+        if bg_conn is not None:
+            bg_conn.close()
+        with _embedding_lock:
+            _active_embeddings.discard(job_key)
+
+
+def start_background_embeddings(repo_id: int) -> threading.Thread | None:
+    db_path = database.DB_PATH
+    job_key = (str(db_path.resolve()), repo_id)
+    with _embedding_lock:
+        if job_key in _active_embeddings:
+            return None
+        _active_embeddings.add(job_key)
+
+    thread = threading.Thread(
+        target=_run_embeddings_safely,
+        args=(repo_id, db_path, job_key),
+        name=f"repolens-embed-{repo_id}",
+        daemon=True,
+    )
+    thread.start()
+    return thread
 
 def validate_github_url(url: str) -> str:
     url = url.strip().rstrip("/")
@@ -438,31 +486,17 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
         total_files = processed + skipped
         if total_files == 0:
             raise EmptyRepoError("No parseable source files (Python, JavaScript, Java) found in this repo.")
-        set_repo_status(repo_id, "INDEXING", progress=85, files_processed=total_files, conn=conn)
 
-        def _on_embed_progress(done: int, total: int) -> None:
-            pct = 85 + int((done / max(1, total)) * 14)
-            set_repo_status(repo_id, "INDEXING", progress=min(99, pct), files_processed=total_files, conn=conn)
-
-        embedding_warning: str | None = None
-        try:
-            embedder.embed_symbols(conn, repo_id, on_progress=_on_embed_progress)
-        except Exception as e:
-            conn.rollback()
-            logger.exception("Embedding generation failed for repo %s", repo_id)
-            embedding_warning = "Embeddings skipped due to an internal error."
-
-        msg = f"Done. {processed} files parsed, {skipped} unchanged (skipped)."
-        if embedding_warning:
-            msg = f"{msg} ({embedding_warning})"
+        msg = f"Done. {processed} files parsed, {skipped} unchanged (skipped). Embeddings running in background."
         set_repo_status(
             repo_id,
             "READY",
             progress=100,
-            error_message=embedding_warning,
+            error_message=None,
             files_processed=total_files,
             conn=conn,
         )
+        start_background_embeddings(repo_id)
 
         return {
             "repo_id": repo_id,
