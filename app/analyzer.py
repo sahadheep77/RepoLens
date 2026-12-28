@@ -57,6 +57,49 @@ def prepare_repo(url: str) -> int:
         conn.close()
 
 
+def claim_repo_for_analysis(url: str) -> tuple[dict, bool]:
+    clean_url = validate_github_url(url)
+    clean_name = clean_url.rstrip("/").replace("https://github.com/", "").replace("/", "__")
+    clone_path = Path(__file__).parent.parent / "repos" / clean_name
+
+    conn = database.get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, url, status, progress, files_processed, error_message, updated_at FROM repos WHERE url = ?",
+            (clean_url,),
+        )
+        row = cursor.fetchone()
+        existing = dict(row) if row else None
+        if is_job_active(existing):
+            conn.rollback()
+            return existing, False
+
+        cursor.execute(
+            """INSERT INTO repos (url, clone_path, status, progress, error_message, updated_at)
+               VALUES (?, ?, 'PENDING', 0, NULL, datetime('now'))
+               ON CONFLICT(url) DO UPDATE SET
+                   status = 'PENDING',
+                   progress = 0,
+                   error_message = NULL,
+                   updated_at = datetime('now')""",
+            (clean_url, str(clone_path)),
+        )
+        cursor.execute(
+            "SELECT id, url, status, progress, files_processed, error_message, updated_at FROM repos WHERE url = ?",
+            (clean_url,),
+        )
+        claimed_row = dict(cursor.fetchone())
+        conn.commit()
+        return claimed_row, True
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def set_repo_status(
     repo_id: int,
     status: str,

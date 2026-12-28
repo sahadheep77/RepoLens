@@ -354,3 +354,30 @@ class TestAnalyzeRepoLocking:
         callers = {e["caller"] for e in dump["call_graph"]}
         assert "p.A#run()" in callers
         assert "p.B#hi()" in callers
+
+    def test_concurrent_claim_allows_only_one_winner(self, isolated_db):
+        import threading
+
+        barrier = threading.Barrier(6)
+        results = []
+        errors = []
+
+        def worker():
+            try:
+                barrier.wait()
+                results.append(analyzer.claim_repo_for_analysis("https://github.com/org/race-repo"))
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert errors == []
+        winners = [row for row, claimed in results if claimed]
+        losers = [row for row, claimed in results if not claimed]
+        assert len(winners) == 1
+        assert len(losers) == 5
+        assert {r["id"] for r, _ in results} == {winners[0]["id"]}
