@@ -83,3 +83,39 @@ class TestEmbedText:
             f"Expected login similarity ({sim_login:.3f}) > "
             f"unrelated similarity ({sim_unrelated:.3f})"
         )
+
+
+class TestGetModelConcurrency:
+
+    def test_get_model_loads_only_once_under_concurrency(self, monkeypatch):
+        import threading
+        import time
+        from app import embedder
+
+        monkeypatch.setattr(embedder, "_model", None)
+        load_count = 0
+        count_lock = threading.Lock()
+        barrier = threading.Barrier(6)
+        results = []
+
+        def fake_ctor(name):
+            nonlocal load_count
+            time.sleep(0.05)
+            with count_lock:
+                load_count += 1
+            return object()
+
+        monkeypatch.setattr(embedder, "SentenceTransformer", fake_ctor)
+
+        def worker():
+            barrier.wait()
+            results.append(embedder.get_model())
+
+        threads = [threading.Thread(target=worker) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert load_count == 1
+        assert len({id(r) for r in results}) == 1

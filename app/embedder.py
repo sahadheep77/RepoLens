@@ -1,5 +1,6 @@
 import io
 import sqlite3
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -7,14 +8,17 @@ from sentence_transformers import SentenceTransformer
 
 MODEL_NAME = "all-MiniLM-L6-v2"
 _model: SentenceTransformer | None = None
+_model_lock = threading.Lock()
 
 
 def get_model() -> SentenceTransformer:
     global _model
     if _model is None:
-        print(f"[EMBED] Loading model '{MODEL_NAME}' (first run may download it)…")
-        _model = SentenceTransformer(MODEL_NAME)
-        print("[EMBED] Model ready.")
+        with _model_lock:
+            if _model is None:
+                print(f"[EMBED] Loading model '{MODEL_NAME}' (first run may download it)…")
+                _model = SentenceTransformer(MODEL_NAME)
+                print("[EMBED] Model ready.")
     return _model
 
 
