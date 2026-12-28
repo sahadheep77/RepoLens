@@ -300,27 +300,56 @@ def _parse_java(source: str) -> tuple[list[Symbol], list[str]]:
 
                         params_node = member.child_by_field_name("parameters")
                         param_types = []
+                        var_types = dict(field_types)
                         if params_node:
                             for param in params_node.children:
                                 if param.type == "formal_parameter":
                                     p_type = param.child_by_field_name("type")
+                                    p_name = param.child_by_field_name("name")
                                     if p_type:
-                                        param_types.append(_node_text(p_type, source_bytes).strip())
+                                        p_type_text = _node_text(p_type, source_bytes).strip()
+                                        param_types.append(p_type_text)
+                                        if p_name:
+                                            var_types[_node_text(p_name, source_bytes).strip()] = p_type_text
                         param_str = ",".join(param_types)
                         method_id = f"{full_class_id}#{m_name}({param_str})"
 
                         calls: list[str] = []
                         if m_body:
                             def find_calls(node):
-                                if node.type == "method_invocation":
+                                if node.type == "local_variable_declaration":
+                                    v_type = node.child_by_field_name("type")
+                                    if v_type:
+                                        t_text = _node_text(v_type, source_bytes).strip()
+                                        if t_text and t_text != "var":
+                                            for child in node.children:
+                                                if child.type == "variable_declarator":
+                                                    v_name = child.child_by_field_name("name")
+                                                    if v_name:
+                                                        var_types[_node_text(v_name, source_bytes).strip()] = t_text
+                                elif node.type == "enhanced_for_statement":
+                                    v_type = node.child_by_field_name("type")
+                                    v_name = node.child_by_field_name("name")
+                                    if v_type and v_name:
+                                        t_text = _node_text(v_type, source_bytes).strip()
+                                        if t_text and t_text != "var":
+                                            var_types[_node_text(v_name, source_bytes).strip()] = t_text
+                                elif node.type == "method_invocation":
                                     call_name_node = node.child_by_field_name("name")
                                     call_name = _node_text(call_name_node, source_bytes) if call_name_node else ""
                                     obj_node = node.child_by_field_name("object")
                                     obj_name = _node_text(obj_node, source_bytes) if obj_node else ""
 
                                     target_class = ""
-                                    if obj_name in field_types:
-                                        raw_type = field_types[obj_name]
+                                    if obj_name.startswith("this."):
+                                        field_name = obj_name.removeprefix("this.")
+                                        if field_name in field_types:
+                                            raw_type = field_types[field_name]
+                                            target_class = import_map.get(raw_type, f"{package_name}.{raw_type}" if package_name else raw_type)
+                                        else:
+                                            target_class = obj_name
+                                    elif obj_name in var_types:
+                                        raw_type = var_types[obj_name]
                                         target_class = import_map.get(raw_type, f"{package_name}.{raw_type}" if package_name else raw_type)
                                     elif obj_name in import_map:
                                         target_class = import_map[obj_name]
