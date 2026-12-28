@@ -11,7 +11,7 @@ from tree_sitter import Language, Parser
 PY_LANGUAGE = Language(tspython.language())
 JS_LANGUAGE = Language(tsjavascript.language())
 JAVA_LANGUAGE = Language(tsjava.language())
-PARSER_VERSION = "3"
+PARSER_VERSION = "4"
 
 _JAVA_LANG_TYPES = {
     "ArithmeticException", "AutoCloseable", "Boolean", "Byte", "CharSequence",

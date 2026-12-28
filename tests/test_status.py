@@ -620,6 +620,62 @@ class TestAnalyzeRepoLocking:
         assert "Shared#ping" in run_sym["calls"]
         assert "List#size" in run_sym["calls"]
 
+    def test_moving_java_class_between_packages_updates_unchanged_caller(self, isolated_db, tmp_path, monkeypatch):
+        repo_dir = tmp_path / "move_pkg_repo"
+        (repo_dir / "app").mkdir(parents=True)
+        (repo_dir / "pkg1").mkdir(parents=True)
+        (repo_dir / "pkg2").mkdir(parents=True)
+
+        (repo_dir / "app" / "OrderController.java").write_text(
+            "package com.example.app;\n"
+            "import com.example.pkg1.*;\n"
+            "import com.example.pkg2.*;\n"
+            "public class OrderController {\n"
+            "    private OrderService service;\n"
+            "    public void run() { service.checkout(); }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (repo_dir / "pkg1" / "OrderService.java").write_text(
+            "package com.example.pkg1;\npublic class OrderService { public void checkout() {} }\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
+        monkeypatch.setattr(analyzer, "start_background_embeddings", lambda rid: None)
+
+        first = analyzer.analyze_repo("https://github.com/org/move-pkg-repo")
+        rid = first["repo_id"]
+        assert {e["callee"] for e in analyzer.get_repo_dump(rid)["call_graph"]} == {
+            "com.example.pkg1.OrderService#checkout"
+        }
+
+        # Move OrderService from pkg1 -> pkg2 while leaving OrderController.java untouched.
+        (repo_dir / "pkg1" / "OrderService.java").unlink()
+        (repo_dir / "pkg2" / "OrderService.java").write_text(
+            "package com.example.pkg2;\npublic class OrderService { public void checkout() {} }\n",
+            encoding="utf-8",
+        )
+        second = analyzer.analyze_repo("https://github.com/org/move-pkg-repo", repo_id=rid)
+        assert "1 unchanged (skipped)" in second["message"]
+
+        dump2 = analyzer.get_repo_dump(rid)
+        assert {e["callee"] for e in dump2["call_graph"]} == {
+            "com.example.pkg2.OrderService#checkout"
+        }
+        ctrl_file = next(f for f in dump2["files"] if f["path"].endswith("OrderController.java"))
+        run_sym = next(s for s in ctrl_file["symbols"] if s["name"] == "run")
+        assert run_sym["calls"] == ["com.example.pkg2.OrderService#checkout"]
+
+        # Delete OrderService completely: edge reverts to unqualified instead of keeping stale pkg2.
+        (repo_dir / "pkg2" / "OrderService.java").unlink()
+        analyzer.analyze_repo("https://github.com/org/move-pkg-repo", repo_id=rid)
+        dump3 = analyzer.get_repo_dump(rid)
+        assert {e["callee"] for e in dump3["call_graph"]} == {"OrderService#checkout"}
+        ctrl_file3 = next(f for f in dump3["files"] if f["path"].endswith("OrderController.java"))
+        run_sym3 = next(s for s in ctrl_file3["symbols"] if s["name"] == "run")
+        assert run_sym3["calls"] == ["OrderService#checkout"]
+
     def test_overlapping_reindex_reruns_background_embeddings_for_new_symbols(self, isolated_db, tmp_path, monkeypatch):
         import threading
 

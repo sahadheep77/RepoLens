@@ -73,7 +73,8 @@ def init_db(conn: sqlite3.Connection | None = None) -> None:
             enclosing_class TEXT,
             signature       TEXT,
             fields_json     TEXT,
-            calls_json      TEXT
+            calls_json      TEXT,
+            raw_calls_json  TEXT
         )
     """)
 
@@ -82,6 +83,7 @@ def init_db(conn: sqlite3.Connection | None = None) -> None:
     _add_column_if_missing(cursor, "symbols", "signature TEXT")
     _add_column_if_missing(cursor, "symbols", "fields_json TEXT")
     _add_column_if_missing(cursor, "symbols", "calls_json TEXT")
+    _add_column_if_missing(cursor, "symbols", "raw_calls_json TEXT")
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS imports (
@@ -98,11 +100,13 @@ def init_db(conn: sqlite3.Connection | None = None) -> None:
             repo_id     INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
             file_id     INTEGER REFERENCES files(id) ON DELETE CASCADE,
             caller      TEXT    NOT NULL,
-            callee      TEXT    NOT NULL
+            callee      TEXT    NOT NULL,
+            raw_callee  TEXT
         )
     """)
 
     _add_column_if_missing(cursor, "call_edges", "file_id INTEGER REFERENCES files(id) ON DELETE CASCADE")
+    _add_column_if_missing(cursor, "call_edges", "raw_callee TEXT")
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS embeddings (

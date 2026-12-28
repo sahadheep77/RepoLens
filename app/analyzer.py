@@ -451,10 +451,10 @@ def _resolve_wildcard_call_edges(conn, repo_id: int) -> None:
 
     updated = False
     cursor.execute(
-        """SELECT s.id, f.path, s.calls_json
+        """SELECT s.id, f.path, s.calls_json, s.raw_calls_json
            FROM symbols s
            JOIN files f ON f.id = s.file_id
-           WHERE f.repo_id = ? AND s.calls_json IS NOT NULL""",
+           WHERE f.repo_id = ? AND COALESCE(s.raw_calls_json, s.calls_json) IS NOT NULL""",
         (repo_id,),
     )
     for row in cursor.fetchall():
@@ -462,25 +462,24 @@ def _resolve_wildcard_call_edges(conn, repo_id: int) -> None:
         wildcard_pkgs = wildcards_by_file.get(path)
         if not wildcard_pkgs:
             continue
-        calls = json.loads(row["calls_json"])
+        raw_calls_str = row["raw_calls_json"] if row["raw_calls_json"] is not None else row["calls_json"]
+        raw_calls = json.loads(raw_calls_str)
         own_pkg = file_package.get(path)
         new_calls: list[str] = []
-        changed = False
-        for callee in calls:
+        for callee in raw_calls:
             resolved = _resolve_wildcard_callee(callee, own_pkg, wildcard_pkgs, classes_by_id)
-            if resolved != callee:
-                changed = True
             if resolved not in new_calls:
                 new_calls.append(resolved)
-        if changed:
+        new_calls_str = json.dumps(new_calls)
+        if new_calls_str != row["calls_json"]:
             cursor.execute(
                 "UPDATE symbols SET calls_json = ? WHERE id = ?",
-                (json.dumps(new_calls), row["id"]),
+                (new_calls_str, row["id"]),
             )
             updated = True
 
     cursor.execute(
-        """SELECT ce.id, f.path, ce.callee
+        """SELECT ce.id, f.path, ce.callee, ce.raw_callee
            FROM call_edges ce
            JOIN files f ON f.id = ce.file_id
            WHERE ce.repo_id = ?""",
@@ -491,9 +490,9 @@ def _resolve_wildcard_call_edges(conn, repo_id: int) -> None:
         wildcard_pkgs = wildcards_by_file.get(path)
         if not wildcard_pkgs:
             continue
-        callee = row["callee"]
-        resolved = _resolve_wildcard_callee(callee, file_package.get(path), wildcard_pkgs, classes_by_id)
-        if resolved != callee:
+        raw_callee = row["raw_callee"] if row["raw_callee"] is not None else row["callee"]
+        resolved = _resolve_wildcard_callee(raw_callee, file_package.get(path), wildcard_pkgs, classes_by_id)
+        if resolved != row["callee"]:
             cursor.execute(
                 "UPDATE call_edges SET callee = ? WHERE id = ?",
                 (resolved, row["id"]),
@@ -601,15 +600,15 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
                 calls_str = json.dumps(sym.calls) if sym.calls else None
 
                 cursor.execute(
-                    """INSERT INTO symbols (file_id, kind, name, start_line, end_line, source, symbol_id, enclosing_class, signature, fields_json, calls_json)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (file_id, sym.kind, sym.name, sym.start_line, sym.end_line, sym.source, sym.id, sym.enclosing_class, sym.signature, fields_str, calls_str),
+                    """INSERT INTO symbols (file_id, kind, name, start_line, end_line, source, symbol_id, enclosing_class, signature, fields_json, calls_json, raw_calls_json)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (file_id, sym.kind, sym.name, sym.start_line, sym.end_line, sym.source, sym.id, sym.enclosing_class, sym.signature, fields_str, calls_str, calls_str),
                 )
 
                 if sym.id and sym.calls:
                     cursor.executemany(
-                        "INSERT INTO call_edges (repo_id, file_id, caller, callee) VALUES (?, ?, ?, ?)",
-                        [(repo_id, file_id, sym.id, callee) for callee in sym.calls],
+                        "INSERT INTO call_edges (repo_id, file_id, caller, callee, raw_callee) VALUES (?, ?, ?, ?, ?)",
+                        [(repo_id, file_id, sym.id, callee, callee) for callee in sym.calls],
                     )
 
             for imp in analysis.imports:
