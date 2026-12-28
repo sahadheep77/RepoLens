@@ -410,12 +410,32 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
                 cur_progress = 35 + int((idx / max(1, total_source_count)) * 35)
                 set_repo_status(repo_id, "PARSING", progress=cur_progress, files_processed=processed + skipped, conn=conn)
 
-        set_repo_status(repo_id, "INDEXING", progress=85, files_processed=processed + skipped, conn=conn)
-        embedder.embed_symbols(conn, repo_id)
-
         total_files = processed + skipped
+        set_repo_status(repo_id, "INDEXING", progress=85, files_processed=total_files, conn=conn)
+
+        def _on_embed_progress(done: int, total: int) -> None:
+            pct = 85 + int((done / max(1, total)) * 14)
+            set_repo_status(repo_id, "INDEXING", progress=min(99, pct), files_processed=total_files, conn=conn)
+
+        embedding_warning: str | None = None
+        try:
+            embedder.embed_symbols(conn, repo_id, on_progress=_on_embed_progress)
+        except Exception as e:
+            conn.rollback()
+            embedding_warning = f"Embeddings skipped: {e}"
+            print(f"[EMBED] Warning for repo {repo_id}: {e}")
+
         msg = f"Done. {processed} files parsed, {skipped} unchanged (skipped)."
-        set_repo_status(repo_id, "READY", progress=100, files_processed=total_files, conn=conn)
+        if embedding_warning:
+            msg = f"{msg} ({embedding_warning})"
+        set_repo_status(
+            repo_id,
+            "READY",
+            progress=100,
+            error_message=embedding_warning,
+            files_processed=total_files,
+            conn=conn,
+        )
 
         return {
             "repo_id": repo_id,

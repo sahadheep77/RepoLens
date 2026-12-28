@@ -1,12 +1,15 @@
 import io
+import os
 import sqlite3
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
 from sentence_transformers import SentenceTransformer
 
 MODEL_NAME = "all-MiniLM-L6-v2"
+EMBED_BATCH_SIZE = max(1, int(os.environ.get("REPOLENS_EMBED_BATCH_SIZE", "64")))
 _model: SentenceTransformer | None = None
 _model_lock = threading.Lock()
 
@@ -39,42 +42,65 @@ def embed_text(text: str) -> np.ndarray:
     return vec.astype(np.float32)
 
 
-def embed_symbols(conn: sqlite3.Connection, repo_id: int) -> int:
+def embed_symbols(
+    conn: sqlite3.Connection,
+    repo_id: int,
+    *,
+    batch_size: int = EMBED_BATCH_SIZE,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> int:
+    batch_size = max(1, batch_size)
     cursor = conn.cursor()
 
     cursor.execute("""
-        SELECT s.id, s.kind, s.name, s.source
+        SELECT s.id
         FROM symbols s
         JOIN files f ON f.id = s.file_id
+        LEFT JOIN embeddings e ON e.symbol_id = s.id
         WHERE f.repo_id = ?
-          AND s.id NOT IN (SELECT symbol_id FROM embeddings)
+          AND e.symbol_id IS NULL
+        ORDER BY s.id
     """, (repo_id,))
-    rows = cursor.fetchall()
+    pending_ids = [row["id"] for row in cursor.fetchall()]
 
-    if not rows:
+    total = len(pending_ids)
+    if total == 0:
         return 0
 
-    texts = []
-    ids = []
-    for row in rows:
-        text = f"{row['kind']} {row['name']}:\n{row['source'][:1000]}"
-        texts.append(text)
-        ids.append(row["id"])
-
-    print(f"[EMBED] Embedding {len(texts)} symbols…")
+    print(f"[EMBED] Embedding {total} symbols in batches of {batch_size}…")
     model = get_model()
-    vectors = model.encode(texts, normalize_embeddings=True, show_progress_bar=False)
+    saved = 0
 
-    for sym_id, vec in zip(ids, vectors):
-        blob = _array_to_bytes(vec.astype(np.float32))
+    for start in range(0, total, batch_size):
+        chunk_ids = pending_ids[start:start + batch_size]
+        placeholders = ",".join("?" for _ in chunk_ids)
         cursor.execute(
-            "INSERT OR REPLACE INTO embeddings (symbol_id, vector) VALUES (?, ?)",
-            (sym_id, blob),
+            f"SELECT id, kind, name, source FROM symbols WHERE id IN ({placeholders}) ORDER BY id",
+            chunk_ids,
         )
+        rows = cursor.fetchall()
+        if not rows:
+            continue
 
-    conn.commit()
-    print(f"[EMBED] Saved {len(ids)} embeddings.")
-    return len(ids)
+        ids = [row["id"] for row in rows]
+        texts = [f"{row['kind']} {row['name']}:\n{row['source'][:1000]}" for row in rows]
+
+        vectors = model.encode(texts, normalize_embeddings=True, show_progress_bar=False)
+        payload = [
+            (sym_id, _array_to_bytes(np.asarray(vec, dtype=np.float32)))
+            for sym_id, vec in zip(ids, vectors)
+        ]
+        cursor.executemany(
+            "INSERT OR REPLACE INTO embeddings (symbol_id, vector) VALUES (?, ?)",
+            payload,
+        )
+        conn.commit()
+        saved += len(payload)
+        if on_progress is not None:
+            on_progress(saved, total)
+
+    print(f"[EMBED] Saved {saved} embeddings.")
+    return saved
 
 
 def search(
