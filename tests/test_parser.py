@@ -151,6 +151,45 @@ public class ApiClient {
         assert "org.springframework.web.client.RestClient#builder" in call_sym.calls
         assert not any("()" in c for c in call_sym.calls)
 
+    def test_java_enum_and_nested_class_parsing(self):
+        source = """\
+package com.example;
+
+public enum Status {
+    OPEN("open"), CLOSED("closed");
+
+    private final String label;
+
+    Status(String label) { this.label = label; }
+    public String getLabel() { return label; }
+}
+
+public class Outer {
+    public void start() {}
+
+    public static class Inner {
+        public void run() { helper(); }
+        private void helper() {}
+    }
+}
+"""
+        symbols, _ = _parse_java(source)
+        ids = {s.id for s in symbols}
+        assert "com.example.Status" in ids
+        assert "com.example.Status#Status(String)" in ids
+        assert "com.example.Status#getLabel()" in ids
+        assert "com.example.Outer" in ids
+        assert "com.example.Outer#start()" in ids
+        assert "com.example.Outer.Inner" in ids
+        assert "com.example.Outer.Inner#run()" in ids
+        assert "com.example.Outer.Inner#helper()" in ids
+
+        status_sym = next(s for s in symbols if s.id == "com.example.Status")
+        assert status_sym.fields == ["private final String label;"]
+        inner_run = next(s for s in symbols if s.id == "com.example.Outer.Inner#run()")
+        assert inner_run.enclosing_class == "com.example.Outer.Inner"
+        assert "com.example.Outer.Inner#helper" in inner_run.calls
+
 
 class TestPythonParsing:
 
