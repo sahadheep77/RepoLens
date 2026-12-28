@@ -291,7 +291,6 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
 
         processed = 0
         skipped = 0
-        collected_call_edges: list[tuple[int, str, str]] = []
 
         total_source_count = len(source_files)
 
@@ -349,8 +348,10 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
                 )
 
                 if sym.id and sym.calls:
-                    for callee in sym.calls:
-                        collected_call_edges.append((file_id, sym.id, callee))
+                    cursor.executemany(
+                        "INSERT INTO call_edges (repo_id, file_id, caller, callee) VALUES (?, ?, ?, ?)",
+                        [(repo_id, file_id, sym.id, callee) for callee in sym.calls],
+                    )
 
             for imp in analysis.imports:
                 cursor.execute(
@@ -365,13 +366,6 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
             if idx % 10 == 0:
                 cur_progress = 35 + int((idx / max(1, total_source_count)) * 35)
                 set_repo_status(repo_id, "PARSING", progress=cur_progress, files_processed=processed + skipped, conn=conn)
-
-        if collected_call_edges:
-            cursor.executemany(
-                "INSERT INTO call_edges (repo_id, file_id, caller, callee) VALUES (?, ?, ?, ?)",
-                [(repo_id, f_id, caller, callee) for f_id, caller, callee in collected_call_edges],
-            )
-            conn.commit()
 
         set_repo_status(repo_id, "INDEXING", progress=85, files_processed=processed + skipped, conn=conn)
         embedder.embed_symbols(conn, repo_id)
