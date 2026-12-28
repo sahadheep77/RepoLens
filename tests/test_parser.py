@@ -110,6 +110,31 @@ public class OrderService {
         assert "com.example.repository.OrderRepository#save" in run_sym.calls
         assert "com.example.model.Pet#getName" in run_sym.calls
 
+    def test_java_generic_types_strip_args_for_calls(self):
+        source = """\
+package com.example.service;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import com.example.model.Pet;
+
+public class PetService {
+    private List<Pet> pets;
+
+    public void run(Map<String, Pet> petMap, Optional<Pet> maybePet) {
+        pets.size();
+        petMap.get("max");
+        maybePet.isPresent();
+    }
+}
+"""
+        symbols, _ = _parse_java(source)
+        run_sym = next(s for s in symbols if s.kind == "method" and s.name == "run")
+        assert run_sym.id == "com.example.service.PetService#run(Map<String, Pet>,Optional<Pet>)"
+        assert "java.util.List#size" in run_sym.calls
+        assert "java.util.Map#get" in run_sym.calls
+        assert "java.util.Optional#isPresent" in run_sym.calls
+
 
 class TestPythonParsing:
 

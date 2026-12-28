@@ -272,7 +272,7 @@ def _parse_java(source: str) -> tuple[list[Symbol], list[str]]:
                         type_node = member.child_by_field_name("type")
                         declarator = member.child_by_field_name("declarator")
                         if type_node and declarator:
-                            t_name = _node_text(type_node, source_bytes).strip()
+                            t_name = _node_text(type_node, source_bytes).split("<", 1)[0].strip()
                             v_name = _node_text(declarator.child_by_field_name("name") or declarator, source_bytes).strip()
                             field_types[v_name] = t_name
 
@@ -310,7 +310,7 @@ def _parse_java(source: str) -> tuple[list[Symbol], list[str]]:
                                         p_type_text = _node_text(p_type, source_bytes).strip()
                                         param_types.append(p_type_text)
                                         if p_name:
-                                            var_types[_node_text(p_name, source_bytes).strip()] = p_type_text
+                                            var_types[_node_text(p_name, source_bytes).strip()] = p_type_text.split("<", 1)[0].strip()
                         param_str = ",".join(param_types)
                         method_id = f"{full_class_id}#{m_name}({param_str})"
 
@@ -320,7 +320,7 @@ def _parse_java(source: str) -> tuple[list[Symbol], list[str]]:
                                 if node.type == "local_variable_declaration":
                                     v_type = node.child_by_field_name("type")
                                     if v_type:
-                                        t_text = _node_text(v_type, source_bytes).strip()
+                                        t_text = _node_text(v_type, source_bytes).split("<", 1)[0].strip()
                                         if t_text and t_text != "var":
                                             for child in node.children:
                                                 if child.type == "variable_declarator":
@@ -331,7 +331,7 @@ def _parse_java(source: str) -> tuple[list[Symbol], list[str]]:
                                     v_type = node.child_by_field_name("type")
                                     v_name = node.child_by_field_name("name")
                                     if v_type and v_name:
-                                        t_text = _node_text(v_type, source_bytes).strip()
+                                        t_text = _node_text(v_type, source_bytes).split("<", 1)[0].strip()
                                         if t_text and t_text != "var":
                                             var_types[_node_text(v_name, source_bytes).strip()] = t_text
                                 elif node.type == "method_invocation":
