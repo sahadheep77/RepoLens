@@ -190,6 +190,25 @@ public class Outer {
         assert inner_run.enclosing_class == "com.example.Outer.Inner"
         assert "com.example.Outer.Inner#helper" in inner_run.calls
 
+    def test_java_varargs_produce_unique_ids(self):
+        source = """\
+package com.example;
+
+public class Logger {
+    public void log(String msg) {}
+    public void log(String msg, Object... args) {}
+    public void sum(int... nums) {}
+    public void tag(@SuppressWarnings("all") String... tags) {}
+}
+"""
+        symbols, _ = _parse_java(source)
+        method_ids = [s.id for s in symbols if s.kind == "method"]
+        assert "com.example.Logger#log(String)" in method_ids
+        assert "com.example.Logger#log(String,Object...)" in method_ids
+        assert "com.example.Logger#sum(int...)" in method_ids
+        assert "com.example.Logger#tag(String...)" in method_ids
+        assert len(method_ids) == len(set(method_ids))
+
 
 class TestPythonParsing:
 

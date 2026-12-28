@@ -325,6 +325,14 @@ def _parse_java(source: str) -> tuple[list[Symbol], list[str]]:
                                     param_types.append(p_type_text)
                                     if p_name:
                                         var_types[_node_text(p_name, source_bytes).strip()] = p_type_text.split("<", 1)[0].strip()
+                            elif param.type == "spread_parameter":
+                                type_parts = [
+                                    c for c in param.children
+                                    if c.type not in ("modifiers", "...", "variable_declarator")
+                                ]
+                                if type_parts:
+                                    p_type_text = _node_text(type_parts[-1], source_bytes).strip()
+                                    param_types.append(f"{p_type_text}...")
                     param_str = ",".join(param_types)
                     method_id = f"{full_class_id}#{m_name}({param_str})"
 
