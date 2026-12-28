@@ -145,8 +145,14 @@ class TestGlobalExceptionHandlers:
         class FakeRemotes:
             origin = FakeOrigin()
 
+        class FakeGit:
+            def custom_environment(self, **kwargs):
+                from contextlib import nullcontext
+                return nullcontext()
+
         class FakeRepo:
             remotes = FakeRemotes()
+            git = FakeGit()
 
         monkeypatch.setattr(git, "Repo", lambda path: FakeRepo())
 
@@ -217,3 +223,95 @@ class TestRepoLimits:
         with pytest.raises(RepoLimitExceededError, match="Repository size"):
             utils.clone_repo("https://github.com/org/huge-repo")
         assert not (tmp_path / "org__huge-repo").exists()
+
+
+class TestSymlinkContainment:
+
+    def test_is_within_root_checks_boundaries_and_symlinks(self, tmp_path, monkeypatch):
+        from pathlib import Path
+        from app import utils
+
+        root = tmp_path / "repo"
+        sibling = tmp_path / "repo-secret"
+        root.mkdir()
+        sibling.mkdir()
+        inside = root / "app.py"
+        inside.write_text("def ok(): pass\n", encoding="utf-8")
+        outside = sibling / "secret.py"
+        outside.write_text("SECRET = 1\n", encoding="utf-8")
+
+        assert utils.is_within_root(inside, root) is True
+        assert utils.is_within_root(root, root) is False
+        assert utils.is_within_root(root, root, allow_root=True) is True
+        assert utils.is_within_root(outside, root) is False
+        assert utils.is_within_root(root / ".." / "repo-secret" / "secret.py", root) is False
+
+        orig_is_symlink = Path.is_symlink
+        monkeypatch.setattr(Path, "is_symlink", lambda self: self == inside or orig_is_symlink(self))
+        assert utils.is_within_root(inside, root) is False
+
+    def test_clone_and_delete_reject_paths_outside_repos_dir(self, tmp_path, monkeypatch):
+        from app import utils
+        from app.exceptions import InvalidRepoUrlError
+
+        repos_dir = tmp_path / "repos"
+        repos_dir.mkdir()
+        monkeypatch.setattr(utils, "REPOS_DIR", repos_dir)
+
+        with pytest.raises(InvalidRepoUrlError, match="escapes repos directory"):
+            utils.clone_repo("https://github.com/..")
+
+        outside_dir = tmp_path / "outside"
+        outside_dir.mkdir()
+        with pytest.raises(ValueError, match="outside repos directory"):
+            utils.delete_repo(outside_dir)
+        assert outside_dir.exists()
+
+    def test_clone_repo_passes_core_symlinks_false_env(self, tmp_path, monkeypatch):
+        import git
+        from app import utils
+
+        monkeypatch.setattr(utils, "REPOS_DIR", tmp_path)
+        captured = {}
+
+        def fake_clone_from(url, clone_path, **kwargs):
+            captured.update(kwargs)
+            clone_path.mkdir(parents=True)
+
+        monkeypatch.setattr(git.Repo, "clone_from", fake_clone_from)
+        utils.clone_repo("https://github.com/org/sample")
+
+        env = captured["env"]
+        assert env["GIT_CONFIG_COUNT"] == "1"
+        assert env["GIT_CONFIG_KEY_0"] == "core.symlinks"
+        assert env["GIT_CONFIG_VALUE_0"] == "false"
+
+    def test_walk_size_hash_and_parse_reject_escaping_path(self, tmp_path, monkeypatch):
+        from app import utils
+        from app.parser import parse_file
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        good = repo / "good.py"
+        good.write_text("def ok():\n    return 1\n", encoding="utf-8")
+        outside = tmp_path / "outside.py"
+        outside.write_text("def secret():\n    return 42\n" * 10, encoding="utf-8")
+
+        assert parse_file(outside, repo) is None
+        with pytest.raises(ValueError, match="escapes repository root"):
+            utils.hash_file(outside, root=repo)
+
+        link = repo / "evil.py"
+        try:
+            link.symlink_to(outside)
+        except OSError:
+            # Windows without admin/Developer Mode disallows creating symlinks; simulate via is_within_root / is_symlink
+            from pathlib import Path
+            monkeypatch.setattr(Path, "is_symlink", lambda self: self == link)
+            link.write_text("def fake():\n    return 9\n", encoding="utf-8")
+
+        assert [p.name for p, _ in utils.walk_source_files(repo)] == ["good.py"]
+        assert utils._dir_size_bytes(repo) == good.stat().st_size
+        assert parse_file(link, repo) is None
+        with pytest.raises(ValueError, match="symlink"):
+            utils.hash_file(link, root=repo)

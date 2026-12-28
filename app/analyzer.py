@@ -339,7 +339,7 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
 
         for idx, (file_path, language) in enumerate(source_files):
             rel_path = str(file_path.relative_to(clone_path))
-            new_hash = hash_file(file_path)
+            new_hash = hash_file(file_path, root=clone_path)
 
             cursor.execute(
                 "SELECT id, file_hash FROM files WHERE repo_id = ? AND path = ?",

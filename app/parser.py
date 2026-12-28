@@ -420,8 +420,12 @@ def parse_file(file_path: Path, repo_root: Path) -> FileAnalysis | None:
     if not language:
         return None
 
+    if not utils.is_within_root(file_path, repo_root):
+        print(f"[PARSER] Skipping path outside repository root: {file_path}")
+        return None
+
     try:
-        if file_path.stat().st_size > utils.MAX_FILE_BYTES:
+        if file_path.stat(follow_symlinks=False).st_size > utils.MAX_FILE_BYTES:
             print(f"[PARSER] Skipping oversized file {file_path}")
             return None
         source = file_path.read_text(encoding="utf-8", errors="replace")
