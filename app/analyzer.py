@@ -272,6 +272,22 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
         source_files = walk_source_files(clone_path)
         if not source_files:
             raise EmptyRepoError("No supported source files (Python, JavaScript, Java) found in this repo.")
+        current_paths = {str(p.relative_to(clone_path)) for p,_ in source_files}
+        cursor.execute("SELECT id, path FROM files WHERE repo_id = ?", (repo_id,))
+        stale_files = []
+        for r in cursor.fetchall():
+            if r["path"] not in current_paths:
+                stale_files.append((r["id"],r["path"]))
+        for f_id, f_path in stale_files:
+            cursor.execute("DELETE FROM symbols WHERE file_id = ?", (f_id,))
+            cursor.execute("DELETE FROM call_edges WHERE file_id = ?", (f_id,))
+            cursor.execute(
+                "DELETE FROM imports WHERE repo_id = ? AND from_file = ?",
+                (repo_id, f_path),
+            )
+            cursor.execute("DELETE FROM files WHERE id = ?", (f_id,))
+        if stale_files:
+            conn.commit()
 
         processed = 0
         skipped = 0
@@ -295,8 +311,14 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
 
             analysis = parse_file(file_path, clone_path)
             if analysis is None:
+                if existing:
+                    cursor.execute(
+                        "DELETE FROM imports WHERE repo_id = ? AND from_file = ?",
+                        (repo_id, rel_path),
+                    )
+                    cursor.execute("DELETE FROM files WHERE id = ?", (existing["id"],))
+                    conn.commit()
                 continue
-
             if existing:
                 file_id = existing["id"]
                 cursor.execute(
