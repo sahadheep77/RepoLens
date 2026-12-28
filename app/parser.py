@@ -335,32 +335,34 @@ def _parse_java(source: str) -> tuple[list[Symbol], list[str]]:
                                         if t_text and t_text != "var":
                                             var_types[_node_text(v_name, source_bytes).strip()] = t_text
                                 elif node.type == "method_invocation":
-                                    call_name_node = node.child_by_field_name("name")
-                                    call_name = _node_text(call_name_node, source_bytes) if call_name_node else ""
                                     obj_node = node.child_by_field_name("object")
-                                    obj_name = _node_text(obj_node, source_bytes) if obj_node else ""
+                                    # Skip complex/chained receivers (e.g. a().b().c()), while still recursing below to capture inner calls.
+                                    if obj_node is None or obj_node.type in ("identifier", "this", "field_access"):
+                                        call_name_node = node.child_by_field_name("name")
+                                        call_name = _node_text(call_name_node, source_bytes) if call_name_node else ""
+                                        obj_name = _node_text(obj_node, source_bytes) if obj_node else ""
 
-                                    target_class = ""
-                                    if obj_name.startswith("this."):
-                                        field_name = obj_name.removeprefix("this.")
-                                        if field_name in field_types:
-                                            raw_type = field_types[field_name]
+                                        target_class = ""
+                                        if obj_name.startswith("this."):
+                                            field_name = obj_name.removeprefix("this.")
+                                            if field_name in field_types:
+                                                raw_type = field_types[field_name]
+                                                target_class = import_map.get(raw_type, f"{package_name}.{raw_type}" if package_name else raw_type)
+                                            else:
+                                                target_class = obj_name
+                                        elif obj_name in var_types:
+                                            raw_type = var_types[obj_name]
                                             target_class = import_map.get(raw_type, f"{package_name}.{raw_type}" if package_name else raw_type)
+                                        elif obj_name in import_map:
+                                            target_class = import_map[obj_name]
+                                        elif obj_name == "this" or not obj_name:
+                                            target_class = full_class_id
                                         else:
                                             target_class = obj_name
-                                    elif obj_name in var_types:
-                                        raw_type = var_types[obj_name]
-                                        target_class = import_map.get(raw_type, f"{package_name}.{raw_type}" if package_name else raw_type)
-                                    elif obj_name in import_map:
-                                        target_class = import_map[obj_name]
-                                    elif obj_name == "this" or not obj_name:
-                                        target_class = full_class_id
-                                    else:
-                                        target_class = obj_name
 
-                                    callee_id = f"{target_class}#{call_name}" if target_class else call_name
-                                    if callee_id not in calls:
-                                        calls.append(callee_id)
+                                        callee_id = f"{target_class}#{call_name}" if target_class else call_name
+                                        if callee_id not in calls:
+                                            calls.append(callee_id)
 
                                 for c in node.children:
                                     find_calls(c)
