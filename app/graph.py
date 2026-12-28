@@ -1,4 +1,8 @@
+import posixpath
+
 import networkx as nx
+
+_SOURCE_EXTS = (".py", ".js", ".java")
 
 
 def build_graph(files_with_imports: list[tuple[str, list[str]]]) -> nx.DiGraph:
@@ -17,37 +21,77 @@ def build_graph(files_with_imports: list[tuple[str, list[str]]]) -> nx.DiGraph:
 
     return graph
 
-    
+
+def _normalize_path(path: str) -> str:
+    norm = path.replace("\\", "/")
+    if norm.endswith(_SOURCE_EXTS):
+        norm = norm.rsplit(".", 1)[0]
+    return norm
 
 
-def _build_path_lookup(all_paths: set[str]) -> dict[str, str]:
-    lookup: dict[str, str] = {}
-    for path in all_paths:
-        no_ext = path.replace("\\", "/")
-        if no_ext.endswith((".py", ".js", ".java")):
-            no_ext = no_ext.rsplit(".", 1)[0]
+def _add_lookup_entry(lookup: dict[str, list[str]], key: str, path: str) -> None:
+    entries = lookup.setdefault(key, [])
+    if path not in entries:
+        entries.append(path)
 
-        lookup[no_ext] = path
-        lookup[no_ext.replace("/", ".")] = path
-        lookup[no_ext.split("/")[-1]] = path
-        lookup[no_ext.split("/")[-1].replace("-", "_")] = path
+
+def _build_path_lookup(all_paths: set[str]) -> dict[str, list[str]]:
+    lookup: dict[str, list[str]] = {}
+    for path in sorted(all_paths):
+        no_ext = _normalize_path(path)
+        parts = no_ext.split("/")
+
+        for i in range(len(parts)):
+            suffix = "/".join(parts[i:])
+            _add_lookup_entry(lookup, suffix, path)
+
+        if "-" in parts[-1]:
+            alt_parts = parts[:-1] + [parts[-1].replace("-", "_")]
+            for i in range(len(alt_parts)):
+                _add_lookup_entry(lookup, "/".join(alt_parts[i:]), path)
+
+        # Allow package imports like "requests" to match "src/requests/__init__.py".
+        if parts[-1] == "__init__" and len(parts) > 1:
+            pkg_parts = parts[:-1]
+            for i in range(len(pkg_parts)):
+                _add_lookup_entry(lookup, "/".join(pkg_parts[i:]), path)
 
     return lookup
 
 
-def _resolve_module(module: str, from_path: str, lookup: dict[str, str]) -> str | None:
-    module = module.strip().replace("\\", "/")
+def _pick_candidate(candidates: list[str], target: str, from_path: str) -> str | None:
+    if len(candidates) == 1:
+        return candidates[0]
 
-    if module in lookup:
-        return lookup[module]
+    exact = [c for c in candidates if _normalize_path(c) == target]
+    if len(exact) == 1:
+        return exact[0]
 
-    clean = module.lstrip("./")
-    if clean in lookup:
-        return lookup[clean]
+    from_dir = posixpath.dirname(from_path.replace("\\", "/"))
+    same_dir = [c for c in candidates if posixpath.dirname(c.replace("\\", "/")) == from_dir]
+    if len(same_dir) == 1:
+        return same_dir[0]
 
-    last = module.split(".")[-1].split("/")[-1]
-    if last in lookup:
-        return lookup[last]
+    return None
+
+
+def _resolve_module(module: str, from_path: str, lookup: dict[str, list[str]]) -> str | None:
+    raw = module.strip().replace("\\", "/")
+    if not raw:
+        return None
+
+    # Resolve explicit relative paths (./foo, ../bar) against the importing file's directory.
+    if raw.startswith(("./", "../")):
+        base_dir = posixpath.dirname(from_path.replace("\\", "/"))
+        joined = posixpath.normpath(posixpath.join(base_dir, raw))
+        target = _normalize_path(joined)
+        candidates = lookup.get(target)
+        return _pick_candidate(candidates, target, from_path) if candidates else None
+
+    target = _normalize_path(raw).replace(".", "/")
+    candidates = lookup.get(target)
+    if candidates:
+        return _pick_candidate(candidates, target, from_path)
 
     return None
 
