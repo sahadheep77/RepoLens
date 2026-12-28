@@ -128,3 +128,27 @@ class TestGlobalExceptionHandlers:
         res = client.post("/analyze", json={"url": "https://github.com/org/private-repo", "sync": True})
         assert res.status_code == 502
         assert "Repo not found or is private" in res.json()["detail"]
+
+    def test_failed_git_pull_raises_instead_of_using_stale_code(self, tmp_path, monkeypatch):
+        import git
+        from app import utils
+        from app.exceptions import GitCloneError
+
+        monkeypatch.setattr(utils, "REPOS_DIR", tmp_path)
+        repo_dir = tmp_path / "org__sample"
+        (repo_dir / ".git").mkdir(parents=True)
+
+        class FakeOrigin:
+            def pull(self, **kwargs):
+                raise git.GitCommandError("git pull", 128, stderr=b"network error")
+
+        class FakeRemotes:
+            origin = FakeOrigin()
+
+        class FakeRepo:
+            remotes = FakeRemotes()
+
+        monkeypatch.setattr(git, "Repo", lambda path: FakeRepo())
+
+        with pytest.raises(GitCloneError, match="Git pull failed"):
+            utils.clone_repo("https://github.com/org/sample")

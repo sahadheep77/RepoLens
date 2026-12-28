@@ -40,9 +40,11 @@ def clone_repo(url: str) -> Path:
             else:
                 repo.remotes.origin.pull(kill_after_timeout=30)
             print(f"[GIT] Pulled latest: {clone_path}")
-        except Exception as e:
+        except git.GitCommandError as e:
             safe_msg = str(e).encode("ascii", errors="replace").decode("ascii")
-            print(f"[GIT] Pull skipped ({safe_msg}), using existing checkout")
+            raise GitCloneError(f"Git pull failed: {safe_msg}") from e
+        except git.InvalidGitRepositoryError as e:
+            raise GitCloneError(f"Invalid local git repository at {clone_path}") from e
     else:
         if clone_path.exists():
             shutil.rmtree(clone_path,ignore_errors = True)

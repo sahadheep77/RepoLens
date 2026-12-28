@@ -50,7 +50,7 @@ def _build_path_lookup(all_paths: set[str]) -> dict[str, list[str]]:
             for i in range(len(alt_parts)):
                 _add_lookup_entry(lookup, "/".join(alt_parts[i:]), path)
 
-        # Allow package imports like "requests" to match "src/requests/__init__.py".
+        
         if parts[-1] == "__init__" and len(parts) > 1:
             pkg_parts = parts[:-1]
             for i in range(len(pkg_parts)):
