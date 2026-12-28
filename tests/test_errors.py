@@ -130,7 +130,7 @@ class TestGlobalExceptionHandlers:
         assert "Repo not found or is private" in res.json()["detail"]
 
     def test_failed_git_pull_raises_instead_of_using_stale_code(self, tmp_path, monkeypatch):
-        import git
+        import subprocess
         from app import utils
         from app.exceptions import GitCloneError
 
@@ -138,23 +138,13 @@ class TestGlobalExceptionHandlers:
         repo_dir = tmp_path / "org__sample"
         (repo_dir / ".git").mkdir(parents=True)
 
-        class FakeOrigin:
-            def pull(self, **kwargs):
-                raise git.GitCommandError("git pull", 128, stderr=b"network error")
+        def fake_run_git(args, *, timeout, cwd=None):
+            assert args == ["pull"]
+            assert timeout == utils.GIT_PULL_TIMEOUT_SECONDS
+            assert cwd == repo_dir
+            return subprocess.CompletedProcess(["git", *args], 128, "", "network error")
 
-        class FakeRemotes:
-            origin = FakeOrigin()
-
-        class FakeGit:
-            def custom_environment(self, **kwargs):
-                from contextlib import nullcontext
-                return nullcontext()
-
-        class FakeRepo:
-            remotes = FakeRemotes()
-            git = FakeGit()
-
-        monkeypatch.setattr(git, "Repo", lambda path: FakeRepo())
+        monkeypatch.setattr(utils, "_run_git", fake_run_git)
 
         with pytest.raises(GitCloneError, match="Git pull failed"):
             utils.clone_repo("https://github.com/org/sample")
@@ -207,18 +197,20 @@ class TestRepoLimits:
         assert parse_file(big, tmp_path) is None
 
     def test_clone_repo_rejects_and_removes_oversized_fresh_clone(self, tmp_path, monkeypatch):
-        import git
+        import subprocess
         from app import utils
         from app.exceptions import RepoLimitExceededError
 
         monkeypatch.setattr(utils, "REPOS_DIR", tmp_path)
         monkeypatch.setattr(utils, "MAX_REPO_BYTES", 100)
 
-        def fake_clone_from(url, clone_path, **kwargs):
+        def fake_run_git(args, *, timeout, cwd=None):
+            clone_path = tmp_path / "org__huge-repo"
             clone_path.mkdir(parents=True)
             (clone_path / "big.bin").write_bytes(b"a" * 500)
+            return subprocess.CompletedProcess(["git", *args], 0, "", "")
 
-        monkeypatch.setattr(git.Repo, "clone_from", fake_clone_from)
+        monkeypatch.setattr(utils, "_run_git", fake_run_git)
 
         with pytest.raises(RepoLimitExceededError, match="Repository size"):
             utils.clone_repo("https://github.com/org/huge-repo")
@@ -267,24 +259,37 @@ class TestSymlinkContainment:
             utils.delete_repo(outside_dir)
         assert outside_dir.exists()
 
-    def test_clone_repo_passes_core_symlinks_false_env(self, tmp_path, monkeypatch):
-        import git
+    def test_clone_repo_disables_symlinks_and_sets_timeout(self, tmp_path, monkeypatch):
+        import subprocess
         from app import utils
 
         monkeypatch.setattr(utils, "REPOS_DIR", tmp_path)
         captured = {}
 
-        def fake_clone_from(url, clone_path, **kwargs):
-            captured.update(kwargs)
-            clone_path.mkdir(parents=True)
+        class FakeProc:
+            pid = 12345
+            returncode = 0
 
-        monkeypatch.setattr(git.Repo, "clone_from", fake_clone_from)
+            def communicate(self, timeout=None):
+                captured["timeout"] = timeout
+                return "", ""
+
+            def poll(self):
+                return 0
+
+        def fake_popen(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["env"] = kwargs["env"]
+            (tmp_path / "org__sample").mkdir(parents=True, exist_ok=True)
+            return FakeProc()
+
+        monkeypatch.setattr(subprocess, "Popen", fake_popen)
         utils.clone_repo("https://github.com/org/sample")
 
-        env = captured["env"]
-        assert env["GIT_CONFIG_COUNT"] == "1"
-        assert env["GIT_CONFIG_KEY_0"] == "core.symlinks"
-        assert env["GIT_CONFIG_VALUE_0"] == "false"
+        assert captured["cmd"][:4] == ["git", "-c", "core.symlinks=false", "clone"]
+        assert "--" in captured["cmd"]
+        assert captured["env"]["GIT_TERMINAL_PROMPT"] == "0"
+        assert captured["timeout"] == utils.GIT_CLONE_TIMEOUT_SECONDS
 
     def test_walk_size_hash_and_parse_reject_escaping_path(self, tmp_path, monkeypatch):
         from app import utils
@@ -315,3 +320,75 @@ class TestSymlinkContainment:
         assert parse_file(link, repo) is None
         with pytest.raises(ValueError, match="symlink"):
             utils.hash_file(link, root=repo)
+
+
+class TestGitTimeouts:
+
+    def test_clone_timeout_cleans_up_partial_clone_and_raises(self, tmp_path, monkeypatch):
+        import subprocess
+        from app import utils
+        from app.exceptions import GitCloneError
+
+        monkeypatch.setattr(utils, "REPOS_DIR", tmp_path)
+        monkeypatch.setattr(utils, "GIT_CLONE_TIMEOUT_SECONDS", 7)
+        killed = []
+
+        class FakeProc:
+            pid = 4321
+
+            def communicate(self, timeout=None):
+                if not killed:
+                    raise subprocess.TimeoutExpired(cmd=["git", "clone"], timeout=timeout)
+                return "", ""
+
+            def poll(self):
+                return 1 if killed else None
+
+        def fake_popen(cmd, **kwargs):
+            clone_dir = tmp_path / "org__slow"
+            clone_dir.mkdir(parents=True, exist_ok=True)
+            (clone_dir / "partial.py").write_text("x = 1\n", encoding="utf-8")
+            return FakeProc()
+
+        monkeypatch.setattr(subprocess, "Popen", fake_popen)
+        monkeypatch.setattr(utils, "_kill_process_tree", lambda proc: killed.append(proc.pid))
+
+        with pytest.raises(GitCloneError, match="Git clone timed out after 7s"):
+            utils.clone_repo("https://github.com/org/slow")
+        assert killed == [4321]
+        assert not (tmp_path / "org__slow").exists()
+
+    def test_pull_timeout_preserves_existing_repo_and_raises(self, tmp_path, monkeypatch):
+        import subprocess
+        from app import utils
+        from app.exceptions import GitCloneError
+
+        monkeypatch.setattr(utils, "REPOS_DIR", tmp_path)
+        monkeypatch.setattr(utils, "GIT_PULL_TIMEOUT_SECONDS", 5)
+        repo_dir = tmp_path / "org__sample"
+        (repo_dir / ".git").mkdir(parents=True)
+
+        def fake_run_git(args, *, timeout, cwd=None):
+            raise subprocess.TimeoutExpired(cmd=["git", *args], timeout=timeout)
+
+        monkeypatch.setattr(utils, "_run_git", fake_run_git)
+
+        with pytest.raises(GitCloneError, match="Git pull timed out after 5s"):
+            utils.clone_repo("https://github.com/org/sample")
+        assert repo_dir.exists()
+
+    def test_kill_process_tree_terminates_running_child(self):
+        import os
+        import subprocess
+        import sys
+        from app import utils
+
+        popen_kwargs = {"start_new_session": True} if os.name != "nt" else {}
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            **popen_kwargs,
+        )
+        utils._kill_process_tree(proc)
+        assert proc.poll() is not None

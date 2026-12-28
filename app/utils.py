@@ -1,10 +1,11 @@
 import hashlib
 import os
 import shutil
+import signal
+import subprocess
 from pathlib import Path
 
 from app.exceptions import GitCloneError, InvalidRepoUrlError, RepoLimitExceededError
-import git
 
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 os.environ.setdefault("GIT_TERMINAL_PROMPT", "0")
@@ -12,6 +13,8 @@ os.environ.setdefault("GIT_TERMINAL_PROMPT", "0")
 MAX_REPO_BYTES = int(os.environ.get("REPOLENS_MAX_REPO_MB", "250")) * 1024 * 1024
 MAX_FILES = int(os.environ.get("REPOLENS_MAX_FILES", "2000"))
 MAX_FILE_BYTES = int(os.environ.get("REPOLENS_MAX_FILE_BYTES", str(1 * 1024 * 1024)))
+GIT_PULL_TIMEOUT_SECONDS = int(os.environ.get("REPOLENS_GIT_PULL_TIMEOUT", "30"))
+GIT_CLONE_TIMEOUT_SECONDS = int(os.environ.get("REPOLENS_GIT_CLONE_TIMEOUT", "60"))
 
 SKIP_DIRS = {
     "node_modules", ".git", "venv", ".venv", "env",
@@ -44,13 +47,63 @@ def is_within_root(path: Path, root: Path, *, allow_root: bool = False) -> bool:
     return True
 
 
-def _no_symlinks_git_env() -> dict[str, str]:
-    count = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
-    return {
-        "GIT_CONFIG_COUNT": str(count + 1),
-        f"GIT_CONFIG_KEY_{count}": "core.symlinks",
-        f"GIT_CONFIG_VALUE_{count}": "false",
-    }
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except OSError:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.communicate(timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _run_git(
+    args: list[str],
+    *,
+    timeout: int,
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    cmd = ["git", "-c", "core.symlinks=false", *args]
+    popen_kwargs = {"start_new_session": True} if os.name != "nt" else {}
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **popen_kwargs,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def _dir_size_bytes(root: Path) -> int:
@@ -74,40 +127,48 @@ def clone_repo(url: str) -> Path:
     if not is_within_root(clone_path, REPOS_DIR):
         raise InvalidRepoUrlError(f"Repository path escapes repos directory: {url}")
 
-    git_env = _no_symlinks_git_env()
     is_existing = (clone_path / ".git").exists()
     if is_existing:
         try:
-            # GitPython library
-            repo = git.Repo(clone_path)
-            with repo.git.custom_environment(**git_env):
-                if os.name == "nt":
-                    repo.remotes.origin.pull()
-                else:
-                    repo.remotes.origin.pull(kill_after_timeout=30)
-            print(f"[GIT] Pulled latest: {clone_path}")
-        except git.GitCommandError as e:
-            safe_msg = str(e).encode("ascii", errors="replace").decode("ascii")
-            raise GitCloneError(f"Git pull failed: {safe_msg}") from e
-        except git.InvalidGitRepositoryError as e:
-            raise GitCloneError(f"Invalid local git repository at {clone_path}") from e
+            result = _run_git(["pull"], timeout=GIT_PULL_TIMEOUT_SECONDS, cwd=clone_path)
+        except subprocess.TimeoutExpired as e:
+            raise GitCloneError(
+                f"Git pull timed out after {GIT_PULL_TIMEOUT_SECONDS}s for {url}"
+            ) from e
+        except OSError as e:
+            raise GitCloneError(f"Git pull failed: {e}") from e
+        if result.returncode != 0:
+            safe_msg = (result.stderr or result.stdout or "").strip().encode("ascii", errors="replace").decode("ascii")
+            if "not a git repository" in safe_msg.lower():
+                raise GitCloneError(f"Invalid local git repository at {clone_path}")
+            raise GitCloneError(f"Git pull failed: {safe_msg}")
+        print(f"[GIT] Pulled latest: {clone_path}")
     else:
         if clone_path.exists():
-            shutil.rmtree(clone_path,ignore_errors = True)
+            shutil.rmtree(clone_path, ignore_errors=True)
         try:
-            # GitPython library
-            if os.name == "nt":
-                git.Repo.clone_from(url, clone_path, depth=1, env=git_env)
-            else:
-                git.Repo.clone_from(url, clone_path, depth=1, kill_after_timeout=60, env=git_env)
-            print(f"[GIT] Cloned {url} -> {clone_path}")
-        except git.GitCommandError as e:
+            result = _run_git(
+                ["clone", "--depth", "1", "--", url, str(clone_path)],
+                timeout=GIT_CLONE_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired as e:
             if is_within_root(clone_path, REPOS_DIR):
-                shutil.rmtree(clone_path,ignore_errors = True)
-            safe_msg = str(e).encode("ascii", errors="replace").decode("ascii")
+                shutil.rmtree(clone_path, ignore_errors=True)
+            raise GitCloneError(
+                f"Git clone timed out after {GIT_CLONE_TIMEOUT_SECONDS}s for {url}"
+            ) from e
+        except OSError as e:
+            if is_within_root(clone_path, REPOS_DIR):
+                shutil.rmtree(clone_path, ignore_errors=True)
+            raise GitCloneError(f"Git clone failed: {e}") from e
+        if result.returncode != 0:
+            if is_within_root(clone_path, REPOS_DIR):
+                shutil.rmtree(clone_path, ignore_errors=True)
+            safe_msg = (result.stderr or result.stdout or "").strip().encode("ascii", errors="replace").decode("ascii")
             if "not found" in safe_msg.lower() or "repository" in safe_msg.lower():
-                raise GitCloneError(f"Repo not found or is private: {url}") from e
-            raise GitCloneError(f"Git clone failed: {safe_msg}") from e
+                raise GitCloneError(f"Repo not found or is private: {url}")
+            raise GitCloneError(f"Git clone failed: {safe_msg}")
+        print(f"[GIT] Cloned {url} -> {clone_path}")
 
     repo_size = _dir_size_bytes(clone_path)
     if repo_size > MAX_REPO_BYTES:
