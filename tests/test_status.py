@@ -231,7 +231,7 @@ class TestAnalyzeRepoLocking:
         (repo_dir / "utils.py").write_text("def helper():\n    return 42\n", encoding="utf-8")
 
         monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
-        monkeypatch.setattr(analyzer.embedder, "embed_symbols", lambda conn, repo_id: 0)
+        monkeypatch.setattr(analyzer.embedder, "embed_symbols", lambda conn, repo_id, **kwargs: 0)
 
         result = analyzer.analyze_repo("https://github.com/org/sample-repo")
         assert result["status"] == "READY"
@@ -249,7 +249,29 @@ class TestAnalyzeRepoLocking:
 
         monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
 
-        def broken_embed(conn, repo_id):
+        def broken_parse(file_path, repo_root):
+            conn = analyzer.database.get_connection()
+            conn.close()
+            raise RuntimeError("parse boom")
+
+        monkeypatch.setattr(analyzer, "parse_file", broken_parse)
+
+        with pytest.raises(RuntimeError, match="parse boom"):
+            analyzer.analyze_repo("https://github.com/org/broken-repo")
+
+        status = analyzer.get_repo_status(url="https://github.com/org/broken-repo")
+        assert status["status"] == "FAILED"
+        assert status["error_message"] == "Analysis failed due to an internal error."
+        assert "parse boom" not in status["error_message"]
+
+    def test_embedding_failure_rolls_back_uncommitted_and_still_marks_ready(self, isolated_db, tmp_path, monkeypatch):
+        repo_dir = tmp_path / "embed_warn_repo"
+        repo_dir.mkdir()
+        (repo_dir / "main.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+
+        monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
+
+        def broken_embed(conn, repo_id, **kwargs):
             conn.execute(
                 "INSERT INTO files (repo_id, path, language, file_hash) VALUES (?, ?, ?, ?)",
                 (repo_id, "uncommitted.py", "python", "xyz"),
@@ -258,16 +280,20 @@ class TestAnalyzeRepoLocking:
 
         monkeypatch.setattr(analyzer.embedder, "embed_symbols", broken_embed)
 
-        with pytest.raises(RuntimeError, match="embedding boom"):
-            analyzer.analyze_repo("https://github.com/org/broken-repo")
+        result = analyzer.analyze_repo("https://github.com/org/embed-warn-repo")
+        assert result["status"] == "READY"
+        assert "Embeddings skipped due to an internal error." in result["message"]
+        assert "embedding boom" not in result["message"]
 
-        status = analyzer.get_repo_status(url="https://github.com/org/broken-repo")
-        assert status["status"] == "FAILED"
+        status = analyzer.get_repo_status(repo_id=result["repo_id"])
+        assert status["status"] == "READY"
+        assert status["progress"] == 100
         assert status["files_processed"] == 1
-        assert "embedding boom" in status["error_message"]
+        assert status["error_message"] == "Embeddings skipped due to an internal error."
+        assert "embedding boom" not in status["error_message"]
 
-        struct = analyzer.get_repo_structure(status["id"])
-        assert all(f["path"] != "uncommitted.py" for f in struct["files"])
+        dump = analyzer.get_repo_dump(result["repo_id"])
+        assert [f["path"] for f in dump["files"]] == ["main.py"]
 
     def test_rerun_preserves_call_edges_for_unchanged_files(self, isolated_db, tmp_path, monkeypatch):
         repo_dir = tmp_path / "java_repo"
@@ -282,7 +308,7 @@ class TestAnalyzeRepoLocking:
         )
 
         monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
-        monkeypatch.setattr(analyzer.embedder, "embed_symbols", lambda conn, repo_id: 0)
+        monkeypatch.setattr(analyzer.embedder, "embed_symbols", lambda conn, repo_id, **kwargs: 0)
 
         first = analyzer.analyze_repo("https://github.com/org/java-repo")
         second = analyzer.analyze_repo("https://github.com/org/java-repo", repo_id=first["repo_id"])
@@ -306,7 +332,7 @@ class TestAnalyzeRepoLocking:
         )
 
         monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
-        monkeypatch.setattr(analyzer.embedder, "embed_symbols", lambda conn, repo_id: 0)
+        monkeypatch.setattr(analyzer.embedder, "embed_symbols", lambda conn, repo_id, **kwargs: 0)
 
         first = analyzer.analyze_repo("https://github.com/org/prune-repo")
         rid = first["repo_id"]
@@ -341,7 +367,7 @@ class TestAnalyzeRepoLocking:
 
         monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
         monkeypatch.setattr(analyzer, "parse_file", flaky_parse)
-        monkeypatch.setattr(analyzer.embedder, "embed_symbols", lambda conn, repo_id: 0)
+        monkeypatch.setattr(analyzer.embedder, "embed_symbols", lambda conn, repo_id, **kwargs: 0)
 
         with pytest.raises(RuntimeError, match="simulated mid-parse crash"):
             analyzer.analyze_repo("https://github.com/org/crash-repo")
@@ -354,3 +380,30 @@ class TestAnalyzeRepoLocking:
         callers = {e["caller"] for e in dump["call_graph"]}
         assert "p.A#run()" in callers
         assert "p.B#hi()" in callers
+
+    def test_concurrent_claim_allows_only_one_winner(self, isolated_db):
+        import threading
+
+        barrier = threading.Barrier(6)
+        results = []
+        errors = []
+
+        def worker():
+            try:
+                barrier.wait()
+                results.append(analyzer.claim_repo_for_analysis("https://github.com/org/race-repo"))
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert errors == []
+        winners = [row for row, claimed in results if claimed]
+        losers = [row for row, claimed in results if not claimed]
+        assert len(winners) == 1
+        assert len(losers) == 5
+        assert {r["id"] for r, _ in results} == {winners[0]["id"]}

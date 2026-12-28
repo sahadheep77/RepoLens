@@ -34,6 +34,10 @@ class EmptyRepoError(RepoLensError, ValueError):
     """Raised when a repository contains no supported source files."""
 
 
+class RepoLimitExceededError(RepoLensError, ValueError):
+    """Raised when a repository exceeds configured size or file count limits."""
+
+
 class EmbeddingsNotFoundError(RepoLensError):
     """Raised when semantic search is run before embeddings are indexed."""
 

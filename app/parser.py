@@ -413,12 +413,21 @@ def _parse_java(source: str) -> tuple[list[Symbol], list[str]]:
 
 
 def parse_file(file_path: Path, repo_root: Path) -> FileAnalysis | None:
+    from app import utils
+
     lang_map = {".py": "python", ".js": "javascript", ".java": "java"}
     language = lang_map.get(file_path.suffix.lower())
     if not language:
         return None
 
+    if not utils.is_within_root(file_path, repo_root):
+        print(f"[PARSER] Skipping path outside repository root: {file_path}")
+        return None
+
     try:
+        if file_path.stat(follow_symlinks=False).st_size > utils.MAX_FILE_BYTES:
+            print(f"[PARSER] Skipping oversized file {file_path}")
+            return None
         source = file_path.read_text(encoding="utf-8", errors="replace")
     except Exception as e:
         print(f"[PARSER] Could not read {file_path}: {e}")

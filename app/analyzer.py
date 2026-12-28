@@ -1,12 +1,32 @@
 import json
+import logging
 from pathlib import Path
 
 from app.exceptions import (
     EmptyRepoError,
+    EmbeddingsNotFoundError,
+    GitCloneError,
     InvalidRepoUrlError,
+    RepoLimitExceededError,
     RepoNotFoundError,
     RepoNotReadyError,
 )
+
+logger = logging.getLogger(__name__)
+_PUBLIC_DOMAIN_ERRORS = (
+    InvalidRepoUrlError,
+    GitCloneError,
+    EmptyRepoError,
+    RepoLimitExceededError,
+    RepoNotFoundError,
+    EmbeddingsNotFoundError,
+)
+
+
+def _public_error_message(exc: Exception) -> str:
+    if isinstance(exc, _PUBLIC_DOMAIN_ERRORS):
+        return str(exc)
+    return "Analysis failed due to an internal error."
 from app import database, embedder
 from app.parser import parse_file
 from app.graph import build_graph, rank_files
@@ -53,6 +73,49 @@ def prepare_repo(url: str) -> int:
         conn.commit()
         cursor.execute("SELECT id FROM repos WHERE url = ?", (clean_url,))
         return cursor.fetchone()["id"]
+    finally:
+        conn.close()
+
+
+def claim_repo_for_analysis(url: str) -> tuple[dict, bool]:
+    clean_url = validate_github_url(url)
+    clean_name = clean_url.rstrip("/").replace("https://github.com/", "").replace("/", "__")
+    clone_path = Path(__file__).parent.parent / "repos" / clean_name
+
+    conn = database.get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, url, status, progress, files_processed, error_message, updated_at FROM repos WHERE url = ?",
+            (clean_url,),
+        )
+        row = cursor.fetchone()
+        existing = dict(row) if row else None
+        if is_job_active(existing):
+            conn.rollback()
+            return existing, False
+
+        cursor.execute(
+            """INSERT INTO repos (url, clone_path, status, progress, error_message, updated_at)
+               VALUES (?, ?, 'PENDING', 0, NULL, datetime('now'))
+               ON CONFLICT(url) DO UPDATE SET
+                   status = 'PENDING',
+                   progress = 0,
+                   error_message = NULL,
+                   updated_at = datetime('now')""",
+            (clean_url, str(clone_path)),
+        )
+        cursor.execute(
+            "SELECT id, url, status, progress, files_processed, error_message, updated_at FROM repos WHERE url = ?",
+            (clean_url,),
+        )
+        claimed_row = dict(cursor.fetchone())
+        conn.commit()
+        return claimed_row, True
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -296,7 +359,7 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
 
         for idx, (file_path, language) in enumerate(source_files):
             rel_path = str(file_path.relative_to(clone_path))
-            new_hash = hash_file(file_path)
+            new_hash = hash_file(file_path, root=clone_path)
 
             cursor.execute(
                 "SELECT id, file_hash FROM files WHERE repo_id = ? AND path = ?",
@@ -367,12 +430,32 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
                 cur_progress = 35 + int((idx / max(1, total_source_count)) * 35)
                 set_repo_status(repo_id, "PARSING", progress=cur_progress, files_processed=processed + skipped, conn=conn)
 
-        set_repo_status(repo_id, "INDEXING", progress=85, files_processed=processed + skipped, conn=conn)
-        embedder.embed_symbols(conn, repo_id)
-
         total_files = processed + skipped
+        set_repo_status(repo_id, "INDEXING", progress=85, files_processed=total_files, conn=conn)
+
+        def _on_embed_progress(done: int, total: int) -> None:
+            pct = 85 + int((done / max(1, total)) * 14)
+            set_repo_status(repo_id, "INDEXING", progress=min(99, pct), files_processed=total_files, conn=conn)
+
+        embedding_warning: str | None = None
+        try:
+            embedder.embed_symbols(conn, repo_id, on_progress=_on_embed_progress)
+        except Exception as e:
+            conn.rollback()
+            logger.exception("Embedding generation failed for repo %s", repo_id)
+            embedding_warning = "Embeddings skipped due to an internal error."
+
         msg = f"Done. {processed} files parsed, {skipped} unchanged (skipped)."
-        set_repo_status(repo_id, "READY", progress=100, files_processed=total_files, conn=conn)
+        if embedding_warning:
+            msg = f"{msg} ({embedding_warning})"
+        set_repo_status(
+            repo_id,
+            "READY",
+            progress=100,
+            error_message=embedding_warning,
+            files_processed=total_files,
+            conn=conn,
+        )
 
         return {
             "repo_id": repo_id,
@@ -383,7 +466,8 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
         }
     except Exception as e:
         conn.rollback()
-        set_repo_status(repo_id, "FAILED", progress=0, error_message=str(e), conn=conn)
+        logger.exception("Repository analysis failed for repo %s", repo_id)
+        set_repo_status(repo_id, "FAILED", progress=0, error_message=_public_error_message(e), conn=conn)
         raise
     finally:
         conn.close()

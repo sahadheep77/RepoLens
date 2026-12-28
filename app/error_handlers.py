@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
@@ -7,9 +9,12 @@ from app.exceptions import (
     GitCloneError,
     InvalidRepoUrlError,
     RepoLensError,
+    RepoLimitExceededError,
     RepoNotFoundError,
     RepoNotReadyError,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def register_exception_handlers(app: FastAPI) -> None:
@@ -33,6 +38,16 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def git_clone_handler(request: Request, exc: GitCloneError):
         return JSONResponse(status_code=502, content={"detail": str(exc)})
 
+    @app.exception_handler(RepoLimitExceededError)
+    async def repo_limit_handler(request: Request, exc: RepoLimitExceededError):
+        return JSONResponse(status_code=413, content={"detail": str(exc)})
+
     @app.exception_handler(RepoLensError)
     async def fallback_domain_handler(request: Request, exc: RepoLensError):
-        return JSONResponse(status_code=500, content={"detail": str(exc)})
+        logger.exception("Unhandled domain error on %s", request.url.path, exc_info=exc)
+        return JSONResponse(status_code=500, content={"detail": "Internal server error."})
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(request: Request, exc: Exception):
+        logger.exception("Unhandled server error on %s", request.url.path, exc_info=exc)
+        return JSONResponse(status_code=500, content={"detail": "Internal server error."})

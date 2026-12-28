@@ -51,17 +51,17 @@ def health():
 
 @app.post("/analyze", response_model=AnalyzeResponse, tags=["analysis"], status_code=202)
 def analyze(request: AnalyzeRequest, background_tasks: BackgroundTasks):
-    existing = repo_analyzer.get_repo_status(url=request.url)
-    if repo_analyzer.is_job_active(existing):
+    repo, claimed = repo_analyzer.claim_repo_for_analysis(request.url)
+    if not claimed:
         return AnalyzeResponse(
-            repo_id=existing["id"],
-            url=existing["url"],
-            status=existing["status"],
-            files_processed=existing["files_processed"],
-            message=f"Analysis already in progress ({existing['status']} - {existing['progress']}%). Monitor GET /repos/{existing['id']}/status for live progress.",
+            repo_id=repo["id"],
+            url=repo["url"],
+            status=repo["status"],
+            files_processed=repo["files_processed"],
+            message=f"Analysis already in progress ({repo['status']} - {repo['progress']}%). Monitor GET /repos/{repo['id']}/status for live progress.",
         )
 
-    repo_id = repo_analyzer.prepare_repo(request.url)
+    repo_id = repo["id"]
     if request.sync:
         result = repo_analyzer.analyze_repo(request.url, repo_id=repo_id)
         return AnalyzeResponse(**result)
