@@ -37,34 +37,68 @@ ACTIVE_STATUSES = {"PENDING", "CLONING", "PARSING", "INDEXING"}
 VALID_STATUSES = ACTIVE_STATUSES | {"READY", "FAILED"}
 STALE_JOB_MINUTES = 15
 _active_embeddings: set[tuple[str, int]] = set()
+_rerun_embeddings: set[tuple[str, int]] = set()
 _embedding_lock = threading.Lock()
+_EMBEDDING_WARNING = "Embeddings skipped due to an internal error."
 
 
 def _run_embeddings_safely(repo_id: int, db_path: Path, job_key: tuple[str, int]) -> None:
     bg_conn = None
+    prev_failed = False
     try:
         bg_conn = database.get_connection(db_path=db_path)
-        embedder.embed_symbols(bg_conn, repo_id)
-    except Exception:
-        if bg_conn is not None:
-            bg_conn.rollback()
-        logger.exception("Background embedding generation failed for repo %s", repo_id)
-        if bg_conn is not None:
+        while True:
+            failed = False
             try:
-                bg_conn.execute(
-                    """UPDATE repos
-                       SET error_message = ?, updated_at = datetime('now')
-                       WHERE id = ? AND status = 'READY'""",
-                    ("Embeddings skipped due to an internal error.", repo_id),
-                )
-                bg_conn.commit()
+                embedder.embed_symbols(bg_conn, repo_id)
             except Exception:
-                logger.exception("Failed to record embedding warning for repo %s", repo_id)
+                failed = True
+                bg_conn.rollback()
+                logger.exception("Background embedding generation failed for repo %s", repo_id)
+
+            with _embedding_lock:
+                if job_key in _rerun_embeddings:
+                    _rerun_embeddings.discard(job_key)
+                    prev_failed = prev_failed or failed
+                    continue
+
+            if failed:
+                prev_failed = True
+                try:
+                    bg_conn.execute(
+                        """UPDATE repos
+                           SET error_message = ?, updated_at = datetime('now')
+                           WHERE id = ? AND status = 'READY'""",
+                        (_EMBEDDING_WARNING, repo_id),
+                    )
+                    bg_conn.commit()
+                except Exception:
+                    logger.exception("Failed to record embedding warning for repo %s", repo_id)
+            elif prev_failed:
+                prev_failed = False
+                try:
+                    bg_conn.execute(
+                        """UPDATE repos
+                           SET error_message = NULL, updated_at = datetime('now')
+                           WHERE id = ? AND status = 'READY' AND error_message = ?""",
+                        (repo_id, _EMBEDDING_WARNING),
+                    )
+                    bg_conn.commit()
+                except Exception:
+                    logger.exception("Failed to clear embedding warning for repo %s", repo_id)
+
+            with _embedding_lock:
+                if job_key in _rerun_embeddings:
+                    _rerun_embeddings.discard(job_key)
+                    continue
+                _active_embeddings.discard(job_key)
+                break
     finally:
         if bg_conn is not None:
             bg_conn.close()
         with _embedding_lock:
             _active_embeddings.discard(job_key)
+            _rerun_embeddings.discard(job_key)
 
 
 def start_background_embeddings(repo_id: int) -> threading.Thread | None:
@@ -72,6 +106,7 @@ def start_background_embeddings(repo_id: int) -> threading.Thread | None:
     job_key = (str(db_path.resolve()), repo_id)
     with _embedding_lock:
         if job_key in _active_embeddings:
+            _rerun_embeddings.add(job_key)
             return None
         _active_embeddings.add(job_key)
 

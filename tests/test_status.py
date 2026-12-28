@@ -619,3 +619,57 @@ class TestAnalyzeRepoLocking:
         assert "com.example.app.LocalHelper#help" in run_sym["calls"]
         assert "Shared#ping" in run_sym["calls"]
         assert "List#size" in run_sym["calls"]
+
+    def test_overlapping_reindex_reruns_background_embeddings_for_new_symbols(self, isolated_db, tmp_path, monkeypatch):
+        import threading
+
+        repo_dir = tmp_path / "overlap_embed_repo"
+        repo_dir.mkdir()
+        (repo_dir / "a.py").write_text("def first():\n    return 1\n", encoding="utf-8")
+
+        pass1_started = threading.Event()
+        release_pass1 = threading.Event()
+        calls = 0
+        seen_symbol_names: list[set[str]] = []
+        threads = []
+        real_start = analyzer.start_background_embeddings
+
+        def capture_start(rid):
+            t = real_start(rid)
+            if t is not None:
+                threads.append(t)
+            return t
+
+        def tracking_embed(conn, repo_id, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                pass1_started.set()
+                release_pass1.wait(timeout=5)
+            rows = conn.execute(
+                """SELECT s.name FROM symbols s
+                   JOIN files f ON f.id = s.file_id
+                   WHERE f.repo_id = ?""",
+                (repo_id,),
+            ).fetchall()
+            seen_symbol_names.append({r["name"] for r in rows})
+            return len(rows)
+
+        monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
+        monkeypatch.setattr(analyzer, "start_background_embeddings", capture_start)
+        monkeypatch.setattr(analyzer.embedder, "embed_symbols", tracking_embed)
+
+        first = analyzer.analyze_repo("https://github.com/org/overlap-embed-repo")
+        rid = first["repo_id"]
+        assert pass1_started.wait(timeout=5)
+
+        # Reindex while pass 1 is still active, adding a new symbol.
+        (repo_dir / "b.py").write_text("def second():\n    return 2\n", encoding="utf-8")
+        analyzer.analyze_repo("https://github.com/org/overlap-embed-repo", repo_id=rid)
+        assert len(threads) == 1  # No overlapping second thread spawned.
+
+        release_pass1.set()
+        threads[0].join(timeout=5)
+        assert not threads[0].is_alive()
+        assert calls == 2
+        assert "second" in seen_symbol_names[1]
