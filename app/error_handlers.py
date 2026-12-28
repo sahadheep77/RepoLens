@@ -7,6 +7,7 @@ from app.exceptions import (
     GitCloneError,
     InvalidRepoUrlError,
     RepoLensError,
+    RepoLimitExceededError,
     RepoNotFoundError,
     RepoNotReadyError,
 )
@@ -32,6 +33,10 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(GitCloneError)
     async def git_clone_handler(request: Request, exc: GitCloneError):
         return JSONResponse(status_code=502, content={"detail": str(exc)})
+
+    @app.exception_handler(RepoLimitExceededError)
+    async def repo_limit_handler(request: Request, exc: RepoLimitExceededError):
+        return JSONResponse(status_code=413, content={"detail": str(exc)})
 
     @app.exception_handler(RepoLensError)
     async def fallback_domain_handler(request: Request, exc: RepoLensError):

@@ -152,3 +152,68 @@ class TestGlobalExceptionHandlers:
 
         with pytest.raises(GitCloneError, match="Git pull failed"):
             utils.clone_repo("https://github.com/org/sample")
+
+    def test_repo_limit_exceeded_returns_413(self, client, monkeypatch):
+        from app import analyzer
+        from app.exceptions import RepoLimitExceededError
+
+        def fail_limit(url):
+            raise RepoLimitExceededError("Repository exceeds maximum supported file limit (2000 files).")
+
+        monkeypatch.setattr(analyzer, "clone_repo", fail_limit)
+        res = client.post("/analyze", json={"url": "https://github.com/org/huge-repo", "sync": True})
+        assert res.status_code == 413
+        assert "exceeds maximum" in res.json()["detail"]
+
+
+class TestRepoLimits:
+
+    def test_walk_skips_oversized_file(self, tmp_path, monkeypatch):
+        from app import utils
+
+        monkeypatch.setattr(utils, "MAX_FILE_BYTES", 50)
+        small = tmp_path / "small.py"
+        small.write_text("def ok(): pass\n", encoding="utf-8")
+        big = tmp_path / "big.js"
+        big.write_text("x" * 200, encoding="utf-8")
+
+        results = utils.walk_source_files(tmp_path)
+        assert [p.name for p, _ in results] == ["small.py"]
+
+    def test_walk_raises_when_file_count_exceeds_limit(self, tmp_path, monkeypatch):
+        from app import utils
+        from app.exceptions import RepoLimitExceededError
+
+        monkeypatch.setattr(utils, "MAX_FILES", 2)
+        for i in range(3):
+            (tmp_path / f"f{i}.py").write_text("def f(): pass\n", encoding="utf-8")
+
+        with pytest.raises(RepoLimitExceededError, match="file limit"):
+            utils.walk_source_files(tmp_path)
+
+    def test_parse_file_skips_oversized_file(self, tmp_path, monkeypatch):
+        from app import utils
+        from app.parser import parse_file
+
+        monkeypatch.setattr(utils, "MAX_FILE_BYTES", 50)
+        big = tmp_path / "big.py"
+        big.write_text("def big(): pass\n" * 10, encoding="utf-8")
+        assert parse_file(big, tmp_path) is None
+
+    def test_clone_repo_rejects_and_removes_oversized_fresh_clone(self, tmp_path, monkeypatch):
+        import git
+        from app import utils
+        from app.exceptions import RepoLimitExceededError
+
+        monkeypatch.setattr(utils, "REPOS_DIR", tmp_path)
+        monkeypatch.setattr(utils, "MAX_REPO_BYTES", 100)
+
+        def fake_clone_from(url, clone_path, **kwargs):
+            clone_path.mkdir(parents=True)
+            (clone_path / "big.bin").write_bytes(b"a" * 500)
+
+        monkeypatch.setattr(git.Repo, "clone_from", fake_clone_from)
+
+        with pytest.raises(RepoLimitExceededError, match="Repository size"):
+            utils.clone_repo("https://github.com/org/huge-repo")
+        assert not (tmp_path / "org__huge-repo").exists()
