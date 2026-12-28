@@ -135,6 +135,22 @@ public class PetService {
         assert "java.util.Map#get" in run_sym.calls
         assert "java.util.Optional#isPresent" in run_sym.calls
 
+    def test_java_skips_chained_call_receivers(self):
+        source = """\
+package com.example.client;
+import org.springframework.web.client.RestClient;
+
+public class ApiClient {
+    public void call() {
+        RestClient.builder().baseUrl("http://localhost:8080").build();
+    }
+}
+"""
+        symbols, _ = _parse_java(source)
+        call_sym = next(s for s in symbols if s.kind == "method" and s.name == "call")
+        assert "org.springframework.web.client.RestClient#builder" in call_sym.calls
+        assert not any("()" in c for c in call_sym.calls)
+
 
 class TestPythonParsing:
 
