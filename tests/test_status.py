@@ -548,3 +548,74 @@ class TestAnalyzeRepoLocking:
         status = analyzer.get_repo_status(url="https://github.com/org/ws-repo")
         assert status["status"] == "FAILED"
         assert status["files_processed"] == 0
+
+    def test_wildcard_imports_resolve_internal_java_callees_across_repo(self, isolated_db, tmp_path, monkeypatch):
+        repo_dir = tmp_path / "wildcard_repo"
+        (repo_dir / "app").mkdir(parents=True)
+        (repo_dir / "svc").mkdir(parents=True)
+        (repo_dir / "other").mkdir(parents=True)
+
+        (repo_dir / "app" / "OrderController.java").write_text(
+            "package com.example.app;\n"
+            "import com.example.svc.*;\n"
+            "import com.example.other.*;\n"
+            "import java.util.*;\n"
+            "public class OrderController {\n"
+            "    private OrderService service;\n"
+            "    private Shared dup;\n"
+            "    private LocalHelper local;\n"
+            "    private List<String> items;\n"
+            "    public void run() {\n"
+            "        service.checkout();\n"
+            "        dup.ping();\n"
+            "        local.help();\n"
+            "        items.size();\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (repo_dir / "app" / "LocalHelper.java").write_text(
+            "package com.example.app;\npublic class LocalHelper { public void help() {} }\n",
+            encoding="utf-8",
+        )
+        (repo_dir / "svc" / "Shared.java").write_text(
+            "package com.example.svc;\npublic class Shared { public void ping() {} }\n",
+            encoding="utf-8",
+        )
+        (repo_dir / "other" / "Shared.java").write_text(
+            "package com.example.other;\npublic class Shared { public void ping() {} }\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
+        monkeypatch.setattr(analyzer, "start_background_embeddings", lambda rid: None)
+
+        first = analyzer.analyze_repo("https://github.com/org/wildcard-repo")
+        rid = first["repo_id"]
+        dump1 = analyzer.get_repo_dump(rid)
+        callees1 = {e["callee"] for e in dump1["call_graph"]}
+        # Before OrderService.java exists, stays unqualified; same-package wins; ambiguous & JDK stay unqualified.
+        assert "OrderService#checkout" in callees1
+        assert "com.example.app.LocalHelper#help" in callees1
+        assert "Shared#ping" in callees1
+        assert "List#size" in callees1
+
+        # Adding OrderService.java on a re-run resolves the existing edge without re-parsing OrderController.java.
+        (repo_dir / "svc" / "OrderService.java").write_text(
+            "package com.example.svc;\npublic class OrderService { public void checkout() {} }\n",
+            encoding="utf-8",
+        )
+        second = analyzer.analyze_repo("https://github.com/org/wildcard-repo", repo_id=rid)
+        assert "4 unchanged (skipped)" in second["message"]
+
+        dump2 = analyzer.get_repo_dump(rid)
+        callees2 = {e["callee"] for e in dump2["call_graph"]}
+        assert "com.example.svc.OrderService#checkout" in callees2
+        assert "OrderService#checkout" not in callees2
+
+        ctrl_file = next(f for f in dump2["files"] if f["path"].endswith("OrderController.java"))
+        run_sym = next(s for s in ctrl_file["symbols"] if s["name"] == "run")
+        assert "com.example.svc.OrderService#checkout" in run_sym["calls"]
+        assert "com.example.app.LocalHelper#help" in run_sym["calls"]
+        assert "Shared#ping" in run_sym["calls"]
+        assert "List#size" in run_sym["calls"]

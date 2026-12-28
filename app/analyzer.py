@@ -361,6 +361,114 @@ def get_repo_dump(repo_id: int) -> dict:
         conn.close()
 
 
+def _resolve_wildcard_callee(
+    callee: str,
+    own_pkg: str | None,
+    wildcard_pkgs: list[str],
+    classes_by_id: set[str],
+) -> str:
+    if "#" not in callee:
+        return callee
+    cls_part, method_part = callee.split("#", 1)
+    if not cls_part or "." in cls_part:
+        return callee
+    if own_pkg and f"{own_pkg}.{cls_part}" in classes_by_id:
+        return f"{own_pkg}.{cls_part}#{method_part}"
+    matches = [
+        f"{pkg}.{cls_part}"
+        for pkg in dict.fromkeys(wildcard_pkgs)
+        if f"{pkg}.{cls_part}" in classes_by_id
+    ]
+    if len(matches) == 1:
+        return f"{matches[0]}#{method_part}"
+    return callee
+
+
+def _resolve_wildcard_call_edges(conn, repo_id: int) -> None:
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT from_file, to_module FROM imports WHERE repo_id = ? AND to_module LIKE '%.*'",
+        (repo_id,),
+    )
+    wildcards_by_file: dict[str, list[str]] = {}
+    for row in cursor.fetchall():
+        pkg = row["to_module"][:-2].strip()
+        if pkg:
+            wildcards_by_file.setdefault(row["from_file"], []).append(pkg)
+    if not wildcards_by_file:
+        return
+
+    cursor.execute(
+        """SELECT f.path, s.symbol_id
+           FROM symbols s
+           JOIN files f ON f.id = s.file_id
+           WHERE f.repo_id = ? AND s.kind = 'class' AND s.symbol_id IS NOT NULL
+           ORDER BY s.id""",
+        (repo_id,),
+    )
+    classes_by_id: set[str] = set()
+    file_package: dict[str, str] = {}
+    for row in cursor.fetchall():
+        sid = row["symbol_id"]
+        classes_by_id.add(sid)
+        if row["path"] not in file_package and "." in sid:
+            file_package[row["path"]] = sid.rsplit(".", 1)[0]
+
+    updated = False
+    cursor.execute(
+        """SELECT s.id, f.path, s.calls_json
+           FROM symbols s
+           JOIN files f ON f.id = s.file_id
+           WHERE f.repo_id = ? AND s.calls_json IS NOT NULL""",
+        (repo_id,),
+    )
+    for row in cursor.fetchall():
+        path = row["path"]
+        wildcard_pkgs = wildcards_by_file.get(path)
+        if not wildcard_pkgs:
+            continue
+        calls = json.loads(row["calls_json"])
+        own_pkg = file_package.get(path)
+        new_calls: list[str] = []
+        changed = False
+        for callee in calls:
+            resolved = _resolve_wildcard_callee(callee, own_pkg, wildcard_pkgs, classes_by_id)
+            if resolved != callee:
+                changed = True
+            if resolved not in new_calls:
+                new_calls.append(resolved)
+        if changed:
+            cursor.execute(
+                "UPDATE symbols SET calls_json = ? WHERE id = ?",
+                (json.dumps(new_calls), row["id"]),
+            )
+            updated = True
+
+    cursor.execute(
+        """SELECT ce.id, f.path, ce.callee
+           FROM call_edges ce
+           JOIN files f ON f.id = ce.file_id
+           WHERE ce.repo_id = ?""",
+        (repo_id,),
+    )
+    for row in cursor.fetchall():
+        path = row["path"]
+        wildcard_pkgs = wildcards_by_file.get(path)
+        if not wildcard_pkgs:
+            continue
+        callee = row["callee"]
+        resolved = _resolve_wildcard_callee(callee, file_package.get(path), wildcard_pkgs, classes_by_id)
+        if resolved != callee:
+            cursor.execute(
+                "UPDATE call_edges SET callee = ? WHERE id = ?",
+                (resolved, row["id"]),
+            )
+            updated = True
+
+    if updated:
+        conn.commit()
+
+
 def analyze_repo(url: str, repo_id: int | None = None) -> dict:
     clean_url = validate_github_url(url)
     
@@ -486,6 +594,8 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
         total_files = processed + skipped
         if total_files == 0:
             raise EmptyRepoError("No parseable source files (Python, JavaScript, Java) found in this repo.")
+
+        _resolve_wildcard_call_edges(conn, repo_id)
 
         msg = f"Done. {processed} files parsed, {skipped} unchanged (skipped). Embeddings running in background."
         set_repo_status(
