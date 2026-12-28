@@ -11,6 +11,18 @@ from tree_sitter import Language, Parser
 PY_LANGUAGE = Language(tspython.language())
 JS_LANGUAGE = Language(tsjavascript.language())
 JAVA_LANGUAGE = Language(tsjava.language())
+PARSER_VERSION = "3"
+
+_JAVA_LANG_TYPES = {
+    "ArithmeticException", "AutoCloseable", "Boolean", "Byte", "CharSequence",
+    "Character", "Class", "Double", "Enum", "Error", "Exception", "Float",
+    "IllegalArgumentException", "IllegalStateException",
+    "IndexOutOfBoundsException", "Integer", "Iterable", "Long", "Math",
+    "NullPointerException", "Number", "NumberFormatException", "Object",
+    "Runnable", "RuntimeException", "Short", "String", "StringBuffer",
+    "StringBuilder", "System", "Thread", "Throwable",
+    "UnsupportedOperationException", "Void",
+}
 
 _thread_local = threading.local()
 
@@ -236,6 +248,9 @@ def _parse_java(source: str) -> tuple[list[Symbol], list[str]]:
 
     symbols: list[Symbol] = []
     imports: list[str] = []
+    import_map: dict[str, str] = {}
+    wildcard_imports: list[str] = []
+    static_imports: dict[str, str] = {}
     package_name = ""
 
     for child in root.children:
@@ -244,18 +259,94 @@ def _parse_java(source: str) -> tuple[list[Symbol], list[str]]:
                 if sub.type in ("scoped_identifier", "identifier"):
                     package_name = _node_text(sub, source_bytes).strip()
         elif child.type == "import_declaration":
-            for sub in child.children:
-                if sub.type in ("scoped_identifier", "identifier"):
-                    imports.append(_node_text(sub, source_bytes).strip())
-
-    import_map = {}
-    for imp in imports:
-        simple = imp.split(".")[-1]
-        import_map[simple] = imp
+            is_static = any(sub.type == "static" for sub in child.children)
+            is_wildcard = any(sub.type == "asterisk" for sub in child.children)
+            name_node = next(
+                (sub for sub in child.children if sub.type in ("scoped_identifier", "identifier")),
+                None,
+            )
+            if not name_node:
+                continue
+            imp_text = _node_text(name_node, source_bytes).strip()
+            if is_static and is_wildcard:
+                imports.append(imp_text)
+            elif is_static:
+                if "." in imp_text:
+                    owner, member = imp_text.rsplit(".", 1)
+                    imports.append(owner)
+                    static_imports[member] = owner
+                else:
+                    imports.append(imp_text)
+            elif is_wildcard:
+                imports.append(f"{imp_text}.*")
+                wildcard_imports.append(imp_text)
+            else:
+                imports.append(imp_text)
+                import_map[imp_text.split(".")[-1]] = imp_text
 
     TYPE_NODES = ("class_declaration", "interface_declaration", "record_declaration", "enum_declaration")
+    SCOPED_NODES = (
+        "block",
+        "for_statement",
+        "enhanced_for_statement",
+        "try_with_resources_statement",
+        "catch_clause",
+        "lambda_expression",
+        "switch_block_statement_group",
+    )
 
-    def visit_type(type_decl, enclosing_id: str | None = None, depth: int = 0):
+    local_type_map: dict[str, str] = {}
+
+    def collect_local_types(type_decl, enclosing_id: str | None = None, depth: int = 0):
+        if depth > 3:
+            return
+        name_node = type_decl.child_by_field_name("name")
+        if not name_node:
+            return
+        cname = _node_text(name_node, source_bytes).strip()
+        full_id = f"{enclosing_id}.{cname}" if enclosing_id else (f"{package_name}.{cname}" if package_name else cname)
+        local_type_map.setdefault(cname, full_id)
+        body_node = type_decl.child_by_field_name("body")
+        if body_node:
+            for item in body_node.children:
+                if item.type in TYPE_NODES:
+                    collect_local_types(item, enclosing_id=full_id, depth=depth + 1)
+                elif item.type == "enum_body_declarations":
+                    for sub in item.children:
+                        if sub.type in TYPE_NODES:
+                            collect_local_types(sub, enclosing_id=full_id, depth=depth + 1)
+
+    for child in root.children:
+        if child.type in TYPE_NODES:
+            collect_local_types(child)
+
+    def resolve_type(raw_type: str) -> str:
+        cleaned = raw_type.split("<", 1)[0].strip()
+        if not cleaned or cleaned.endswith("[]"):
+            return cleaned
+        if "." in cleaned:
+            head, tail = cleaned.split(".", 1)
+            if head in import_map:
+                return f"{import_map[head]}.{tail}"
+            if head in local_type_map:
+                return f"{local_type_map[head]}.{tail}"
+            return cleaned
+        if cleaned in import_map:
+            return import_map[cleaned]
+        if cleaned in local_type_map:
+            return local_type_map[cleaned]
+        if cleaned in _JAVA_LANG_TYPES:
+            return f"java.lang.{cleaned}"
+        if wildcard_imports:
+            return cleaned
+        return f"{package_name}.{cleaned}" if package_name else cleaned
+
+    def visit_type(
+        type_decl,
+        enclosing_id: str | None = None,
+        outer_fields: dict[str, str] | None = None,
+        depth: int = 0,
+    ):
         if depth > 3:
             return
 
@@ -267,7 +358,7 @@ def _parse_java(source: str) -> tuple[list[Symbol], list[str]]:
             full_class_id = f"{package_name}.{class_name}" if package_name else class_name
 
         fields: list[str] = []
-        field_types: dict[str, str] = {}
+        field_types: dict[str, str] = dict(outer_fields) if outer_fields else {}
         body_node = type_decl.child_by_field_name("body")
 
         if body_node:
@@ -284,11 +375,13 @@ def _parse_java(source: str) -> tuple[list[Symbol], list[str]]:
                     fields.append(field_text)
 
                     type_node = member.child_by_field_name("type")
-                    declarator = member.child_by_field_name("declarator")
-                    if type_node and declarator:
+                    if type_node:
                         t_name = _node_text(type_node, source_bytes).split("<", 1)[0].strip()
-                        v_name = _node_text(declarator.child_by_field_name("name") or declarator, source_bytes).strip()
-                        field_types[v_name] = t_name
+                        for c_node in member.children:
+                            if c_node.type == "variable_declarator":
+                                v_name = c_node.child_by_field_name("name")
+                                if v_name:
+                                    field_types[_node_text(v_name, source_bytes).strip()] = t_name
 
             symbols.append(Symbol(
                 id=full_class_id,
@@ -314,7 +407,7 @@ def _parse_java(source: str) -> tuple[list[Symbol], list[str]]:
 
                     params_node = member.child_by_field_name("parameters")
                     param_types = []
-                    var_types = dict(field_types)
+                    initial_scope = dict(field_types)
                     if params_node:
                         for param in params_node.children:
                             if param.type == "formal_parameter":
@@ -324,7 +417,7 @@ def _parse_java(source: str) -> tuple[list[Symbol], list[str]]:
                                     p_type_text = _node_text(p_type, source_bytes).strip()
                                     param_types.append(p_type_text)
                                     if p_name:
-                                        var_types[_node_text(p_name, source_bytes).strip()] = p_type_text.split("<", 1)[0].strip()
+                                        initial_scope[_node_text(p_name, source_bytes).strip()] = p_type_text.split("<", 1)[0].strip()
                             elif param.type == "spread_parameter":
                                 type_parts = [
                                     c for c in param.children
@@ -338,7 +431,10 @@ def _parse_java(source: str) -> tuple[list[Symbol], list[str]]:
 
                     calls: list[str] = []
                     if m_body:
-                        def find_calls(node):
+                        def find_calls(node, scope: dict[str, str]):
+                            if node.type in SCOPED_NODES:
+                                scope = dict(scope)
+
                             if node.type == "local_variable_declaration":
                                 v_type = node.child_by_field_name("type")
                                 if v_type:
@@ -348,14 +444,41 @@ def _parse_java(source: str) -> tuple[list[Symbol], list[str]]:
                                             if c_node.type == "variable_declarator":
                                                 v_name = c_node.child_by_field_name("name")
                                                 if v_name:
-                                                    var_types[_node_text(v_name, source_bytes).strip()] = t_text
+                                                    scope[_node_text(v_name, source_bytes).strip()] = t_text
                             elif node.type == "enhanced_for_statement":
                                 v_type = node.child_by_field_name("type")
                                 v_name = node.child_by_field_name("name")
                                 if v_type and v_name:
                                     t_text = _node_text(v_type, source_bytes).split("<", 1)[0].strip()
                                     if t_text and t_text != "var":
-                                        var_types[_node_text(v_name, source_bytes).strip()] = t_text
+                                        scope[_node_text(v_name, source_bytes).strip()] = t_text
+                            elif node.type == "resource":
+                                r_type = node.child_by_field_name("type")
+                                r_name = node.child_by_field_name("name")
+                                if r_type and r_name:
+                                    t_text = _node_text(r_type, source_bytes).split("<", 1)[0].strip()
+                                    if t_text and t_text != "var":
+                                        scope[_node_text(r_name, source_bytes).strip()] = t_text
+                            elif node.type == "catch_formal_parameter":
+                                catch_type = next((c for c in node.children if c.type == "catch_type"), None)
+                                c_name = node.child_by_field_name("name")
+                                if catch_type and c_name:
+                                    type_nodes = [c for c in catch_type.children if c.type != "|"]
+                                    if len(type_nodes) == 1:
+                                        t_text = _node_text(type_nodes[0], source_bytes).split("<", 1)[0].strip()
+                                        if t_text:
+                                            scope[_node_text(c_name, source_bytes).strip()] = t_text
+                            elif node.type == "lambda_expression":
+                                params = node.child_by_field_name("parameters")
+                                if params and params.type == "formal_parameters":
+                                    for param in params.children:
+                                        if param.type == "formal_parameter":
+                                            p_type = param.child_by_field_name("type")
+                                            p_name = param.child_by_field_name("name")
+                                            if p_type and p_name:
+                                                t_text = _node_text(p_type, source_bytes).split("<", 1)[0].strip()
+                                                if t_text and t_text != "var":
+                                                    scope[_node_text(p_name, source_bytes).strip()] = t_text
                             elif node.type == "method_invocation":
                                 obj_node = node.child_by_field_name("object")
                                 # Skip complex/chained receivers (e.g. a().b().c()), while still recursing below to capture inner calls.
@@ -368,17 +491,17 @@ def _parse_java(source: str) -> tuple[list[Symbol], list[str]]:
                                     if obj_name.startswith("this."):
                                         field_name = obj_name.removeprefix("this.")
                                         if field_name in field_types:
-                                            raw_type = field_types[field_name]
-                                            target_class = import_map.get(raw_type, f"{package_name}.{raw_type}" if package_name else raw_type)
+                                            target_class = resolve_type(field_types[field_name])
                                         else:
                                             target_class = obj_name
-                                    elif obj_name in var_types:
-                                        raw_type = var_types[obj_name]
-                                        target_class = import_map.get(raw_type, f"{package_name}.{raw_type}" if package_name else raw_type)
+                                    elif obj_name in scope:
+                                        target_class = resolve_type(scope[obj_name])
                                     elif obj_name in import_map:
                                         target_class = import_map[obj_name]
-                                    elif obj_name == "this" or not obj_name:
+                                    elif obj_name == "this":
                                         target_class = full_class_id
+                                    elif not obj_name:
+                                        target_class = static_imports.get(call_name, full_class_id)
                                     else:
                                         target_class = obj_name
 
@@ -387,9 +510,9 @@ def _parse_java(source: str) -> tuple[list[Symbol], list[str]]:
                                         calls.append(callee_id)
 
                             for c in node.children:
-                                find_calls(c)
+                                find_calls(c, scope)
 
-                        find_calls(m_body)
+                        find_calls(m_body, initial_scope)
 
                     symbols.append(Symbol(
                         id=method_id,
@@ -403,7 +526,12 @@ def _parse_java(source: str) -> tuple[list[Symbol], list[str]]:
                         calls=calls,
                     ))
                 elif member.type in TYPE_NODES:
-                    visit_type(member, enclosing_id=full_class_id, depth=depth + 1)
+                    visit_type(
+                        member,
+                        enclosing_id=full_class_id,
+                        outer_fields=field_types,
+                        depth=depth + 1,
+                    )
 
     for child in root.children:
         if child.type in TYPE_NODES:

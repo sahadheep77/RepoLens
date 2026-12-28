@@ -209,6 +209,115 @@ public class Logger {
         assert "com.example.Logger#tag(String...)" in method_ids
         assert len(method_ids) == len(set(method_ids))
 
+    def test_java_wildcard_and_static_imports(self):
+        source = """\
+package com.example.app;
+import java.util.*;
+import com.example.svc.*;
+import static com.example.Utils.helper;
+import static com.example.Constants.*;
+
+public class Runner {
+    private List<String> items;
+    private Runner self;
+
+    public void run() {
+        helper();
+        items.size();
+        self.ping();
+    }
+
+    public void ping() {}
+}
+"""
+        symbols, imports = _parse_java(source)
+        assert "java.util.*" in imports
+        assert "com.example.svc.*" in imports
+        assert "com.example.Utils" in imports
+        assert "com.example.Constants" in imports
+        assert "com.example.svc" not in imports
+
+        run_sym = next(s for s in symbols if s.kind == "method" and s.name == "run")
+        assert "com.example.Utils#helper" in run_sym.calls
+        assert "List#size" in run_sym.calls
+        assert "com.example.app.List#size" not in run_sym.calls
+        assert "com.example.app.Runner#ping" in run_sym.calls
+
+    def test_java_variable_scope_does_not_leak_and_tracks_try_catch(self):
+        source = """\
+package com.example;
+import com.example.model.User;
+import com.example.model.Admin;
+
+public class ScopeDemo {
+    private User target, backup;
+
+    public void run(boolean flag) {
+        if (flag) {
+            Admin target = new Admin();
+            target.delete();
+        }
+        target.read();
+        backup.notifyUser();
+        try (java.io.InputStream in = null) {
+            in.close();
+        } catch (IllegalArgumentException e) {
+            e.getMessage();
+        }
+    }
+}
+"""
+        symbols, _ = _parse_java(source)
+        run_sym = next(s for s in symbols if s.kind == "method" and s.name == "run")
+        assert "com.example.model.Admin#delete" in run_sym.calls
+        assert "com.example.model.User#read" in run_sym.calls
+        assert "com.example.model.Admin#read" not in run_sym.calls
+        assert "com.example.model.User#notifyUser" in run_sym.calls
+        assert "java.io.InputStream#close" in run_sym.calls
+        assert "java.lang.IllegalArgumentException#getMessage" in run_sym.calls
+
+    def test_java_fully_qualified_types_and_java_lang(self):
+        source = """\
+package com.example.app;
+
+public class QualifiedDemo {
+    private com.other.OrderService svc;
+
+    public void run(java.lang.String raw, String shortStr) {
+        svc.save();
+        raw.trim();
+        shortStr.toLowerCase();
+        com.other.Utils.ping();
+    }
+}
+"""
+        symbols, _ = _parse_java(source)
+        run_sym = next(s for s in symbols if s.kind == "method" and s.name == "run")
+        assert "com.other.OrderService#save" in run_sym.calls
+        assert "com.example.app.com.other.OrderService#save" not in run_sym.calls
+        assert "java.lang.String#trim" in run_sym.calls
+        assert "java.lang.String#toLowerCase" in run_sym.calls
+        assert "com.other.Utils#ping" in run_sym.calls
+
+    def test_java_nested_class_sees_enclosing_fields(self):
+        source = """\
+package com.example;
+import com.example.repo.ItemRepo;
+
+public class Outer {
+    private ItemRepo repo;
+
+    public class Inner {
+        public void load() {
+            repo.findAll();
+        }
+    }
+}
+"""
+        symbols, _ = _parse_java(source)
+        load_sym = next(s for s in symbols if s.id == "com.example.Outer.Inner#load()")
+        assert "com.example.repo.ItemRepo#findAll" in load_sym.calls
+
 
 class TestPythonParsing:
 

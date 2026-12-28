@@ -231,11 +231,13 @@ class TestAnalyzeRepoLocking:
         (repo_dir / "utils.py").write_text("def helper():\n    return 42\n", encoding="utf-8")
 
         monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
-        monkeypatch.setattr(analyzer.embedder, "embed_symbols", lambda conn, repo_id, **kwargs: 0)
+        started = []
+        monkeypatch.setattr(analyzer, "start_background_embeddings", lambda rid: started.append(rid))
 
         result = analyzer.analyze_repo("https://github.com/org/sample-repo")
         assert result["status"] == "READY"
         assert result["files_processed"] == 2
+        assert started == [result["repo_id"]]
 
         status = analyzer.get_repo_status(repo_id=result["repo_id"])
         assert status["status"] == "READY"
@@ -265,25 +267,41 @@ class TestAnalyzeRepoLocking:
         assert "parse boom" not in status["error_message"]
 
     def test_embedding_failure_rolls_back_uncommitted_and_still_marks_ready(self, isolated_db, tmp_path, monkeypatch):
+        import threading
+
         repo_dir = tmp_path / "embed_warn_repo"
         repo_dir.mkdir()
         (repo_dir / "main.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
 
         monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
+        done_event = threading.Event()
+        threads = []
+        real_start = analyzer.start_background_embeddings
+
+        def capture_start(rid):
+            t = real_start(rid)
+            if t is not None:
+                threads.append(t)
+            return t
 
         def broken_embed(conn, repo_id, **kwargs):
-            conn.execute(
-                "INSERT INTO files (repo_id, path, language, file_hash) VALUES (?, ?, ?, ?)",
-                (repo_id, "uncommitted.py", "python", "xyz"),
-            )
-            raise RuntimeError("embedding boom")
+            try:
+                conn.execute(
+                    "INSERT INTO files (repo_id, path, language, file_hash) VALUES (?, ?, ?, ?)",
+                    (repo_id, "uncommitted.py", "python", "xyz"),
+                )
+                raise RuntimeError("embedding boom")
+            finally:
+                done_event.set()
 
+        monkeypatch.setattr(analyzer, "start_background_embeddings", capture_start)
         monkeypatch.setattr(analyzer.embedder, "embed_symbols", broken_embed)
 
         result = analyzer.analyze_repo("https://github.com/org/embed-warn-repo")
         assert result["status"] == "READY"
-        assert "Embeddings skipped due to an internal error." in result["message"]
-        assert "embedding boom" not in result["message"]
+        assert done_event.wait(timeout=5)
+        for t in threads:
+            t.join(timeout=5)
 
         status = analyzer.get_repo_status(repo_id=result["repo_id"])
         assert status["status"] == "READY"
@@ -294,6 +312,50 @@ class TestAnalyzeRepoLocking:
 
         dump = analyzer.get_repo_dump(result["repo_id"])
         assert [f["path"] for f in dump["files"]] == ["main.py"]
+
+    def test_ready_and_dump_do_not_wait_for_embeddings(self, isolated_db, tmp_path, monkeypatch):
+        import threading
+
+        repo_dir = tmp_path / "slow_embed_repo"
+        repo_dir.mkdir()
+        (repo_dir / "main.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+
+        entered = threading.Event()
+        release = threading.Event()
+        threads = []
+        real_start = analyzer.start_background_embeddings
+
+        def capture_start(rid):
+            t = real_start(rid)
+            if t is not None:
+                threads.append(t)
+            return t
+
+        def slow_embed(conn, repo_id, **kwargs):
+            entered.set()
+            release.wait(timeout=5)
+            return 0
+
+        monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
+        monkeypatch.setattr(analyzer, "start_background_embeddings", capture_start)
+        monkeypatch.setattr(analyzer.embedder, "embed_symbols", slow_embed)
+
+        result = analyzer.analyze_repo("https://github.com/org/slow-embed-repo")
+        assert result["status"] == "READY"
+        assert entered.wait(timeout=5)
+        assert len(threads) == 1
+        assert threads[0].is_alive()
+
+        # Starting a second embedding job for the same repo is deduplicated while running.
+        assert real_start(result["repo_id"]) is None
+
+        # Dump is immediately available while embeddings are still blocked.
+        dump = analyzer.get_repo_dump(result["repo_id"])
+        assert [f["path"] for f in dump["files"]] == ["main.py"]
+
+        release.set()
+        threads[0].join(timeout=5)
+        assert not threads[0].is_alive()
 
     def test_rerun_preserves_call_edges_for_unchanged_files(self, isolated_db, tmp_path, monkeypatch):
         repo_dir = tmp_path / "java_repo"
@@ -308,7 +370,7 @@ class TestAnalyzeRepoLocking:
         )
 
         monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
-        monkeypatch.setattr(analyzer.embedder, "embed_symbols", lambda conn, repo_id, **kwargs: 0)
+        monkeypatch.setattr(analyzer, "start_background_embeddings", lambda rid: None)
 
         first = analyzer.analyze_repo("https://github.com/org/java-repo")
         second = analyzer.analyze_repo("https://github.com/org/java-repo", repo_id=first["repo_id"])
@@ -332,7 +394,7 @@ class TestAnalyzeRepoLocking:
         )
 
         monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
-        monkeypatch.setattr(analyzer.embedder, "embed_symbols", lambda conn, repo_id, **kwargs: 0)
+        monkeypatch.setattr(analyzer, "start_background_embeddings", lambda rid: None)
 
         first = analyzer.analyze_repo("https://github.com/org/prune-repo")
         rid = first["repo_id"]
@@ -367,7 +429,7 @@ class TestAnalyzeRepoLocking:
 
         monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
         monkeypatch.setattr(analyzer, "parse_file", flaky_parse)
-        monkeypatch.setattr(analyzer.embedder, "embed_symbols", lambda conn, repo_id, **kwargs: 0)
+        monkeypatch.setattr(analyzer, "start_background_embeddings", lambda rid: None)
 
         with pytest.raises(RuntimeError, match="simulated mid-parse crash"):
             analyzer.analyze_repo("https://github.com/org/crash-repo")
@@ -407,3 +469,82 @@ class TestAnalyzeRepoLocking:
         assert len(winners) == 1
         assert len(losers) == 5
         assert {r["id"] for r, _ in results} == {winners[0]["id"]}
+
+    def test_rerun_reparses_when_parser_version_changes_or_missing(self, isolated_db, tmp_path, monkeypatch):
+        from app import database, parser
+
+        repo_dir = tmp_path / "version_repo"
+        repo_dir.mkdir()
+        (repo_dir / "app.py").write_text("def hello():\n    return 1\n", encoding="utf-8")
+
+        monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
+        monkeypatch.setattr(analyzer, "start_background_embeddings", lambda rid: None)
+
+        first = analyzer.analyze_repo("https://github.com/org/version-repo")
+        assert "1 files parsed, 0 unchanged" in first["message"]
+
+        second = analyzer.analyze_repo("https://github.com/org/version-repo", repo_id=first["repo_id"])
+        assert "0 files parsed, 1 unchanged" in second["message"]
+
+        monkeypatch.setattr(parser, "PARSER_VERSION", "999")
+        third = analyzer.analyze_repo("https://github.com/org/version-repo", repo_id=first["repo_id"])
+        assert "1 files parsed, 0 unchanged" in third["message"]
+
+        conn = database.get_connection()
+        try:
+            stored = conn.execute(
+                "SELECT parser_version FROM files WHERE repo_id = ?", (first["repo_id"],)
+            ).fetchone()["parser_version"]
+            assert stored == "999"
+
+            conn.execute("UPDATE files SET parser_version = NULL WHERE repo_id = ?", (first["repo_id"],))
+            conn.commit()
+        finally:
+            conn.close()
+
+        fourth = analyzer.analyze_repo("https://github.com/org/version-repo", repo_id=first["repo_id"])
+        assert "1 files parsed, 0 unchanged" in fourth["message"]
+
+    def test_empty_repo_and_deleted_all_files_prune_stale_and_fail(self, isolated_db, tmp_path, monkeypatch):
+        from app.exceptions import EmptyRepoError
+
+        repo_dir = tmp_path / "empty_transition_repo"
+        repo_dir.mkdir()
+        (repo_dir / "README.md").write_text("# empty\n", encoding="utf-8")
+        monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
+        monkeypatch.setattr(analyzer, "start_background_embeddings", lambda rid: None)
+
+        with pytest.raises(EmptyRepoError, match="No supported source files"):
+            analyzer.analyze_repo("https://github.com/org/empty-repo")
+        status = analyzer.get_repo_status(url="https://github.com/org/empty-repo")
+        assert status["status"] == "FAILED"
+        assert status["files_processed"] == 0
+
+        # Now index a repo with one file, then delete it and re-run.
+        (repo_dir / "A.java").write_text("package p; class A { void run() { go(); } void go() {} }\n", encoding="utf-8")
+        first = analyzer.analyze_repo("https://github.com/org/empty-transition")
+        rid = first["repo_id"]
+        assert len(analyzer.get_repo_structure(rid)["files"]) == 1
+
+        (repo_dir / "A.java").unlink()
+        with pytest.raises(EmptyRepoError, match="No supported source files"):
+            analyzer.analyze_repo("https://github.com/org/empty-transition", repo_id=rid)
+        status = analyzer.get_repo_status(repo_id=rid)
+        assert status["status"] == "FAILED"
+        assert status["files_processed"] == 0
+        assert analyzer.get_repo_structure(rid)["files"] == []
+
+    def test_whitespace_only_repo_fails_instead_of_ready(self, isolated_db, tmp_path, monkeypatch):
+        from app.exceptions import EmptyRepoError
+
+        repo_dir = tmp_path / "ws_repo"
+        repo_dir.mkdir()
+        (repo_dir / "blank.py").write_text("   \n\t ", encoding="utf-8")
+        monkeypatch.setattr(analyzer, "clone_repo", lambda url: repo_dir)
+        monkeypatch.setattr(analyzer, "start_background_embeddings", lambda rid: None)
+
+        with pytest.raises(EmptyRepoError, match="No parseable source files"):
+            analyzer.analyze_repo("https://github.com/org/ws-repo")
+        status = analyzer.get_repo_status(url="https://github.com/org/ws-repo")
+        assert status["status"] == "FAILED"
+        assert status["files_processed"] == 0

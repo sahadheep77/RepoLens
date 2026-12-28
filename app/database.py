@@ -48,14 +48,17 @@ def init_db(conn: sqlite3.Connection | None = None) -> None:
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS files (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            repo_id     INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
-            path        TEXT    NOT NULL,
-            language    TEXT    NOT NULL,
-            file_hash   TEXT    NOT NULL,
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            repo_id        INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+            path           TEXT    NOT NULL,
+            language       TEXT    NOT NULL,
+            file_hash      TEXT    NOT NULL,
+            parser_version TEXT,
             UNIQUE(repo_id, path)
         )
     """)
+
+    _add_column_if_missing(cursor, "files", "parser_version TEXT")
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS symbols (
@@ -114,14 +117,15 @@ def init_db(conn: sqlite3.Connection | None = None) -> None:
         conn.close()
 
 
-def get_connection() -> sqlite3.Connection:
+def get_connection(db_path: Path | None = None) -> sqlite3.Connection:
     global _initialized
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH), timeout=30.0)
+    target_path = db_path if db_path is not None else DB_PATH
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(target_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
-    if not _initialized:
+    if target_path == DB_PATH and not _initialized:
         with _init_lock:
             if not _initialized:
                 init_db(conn=conn)

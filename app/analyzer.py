@@ -1,5 +1,6 @@
 import json
 import logging
+import threading
 from pathlib import Path
 
 from app.exceptions import (
@@ -27,7 +28,7 @@ def _public_error_message(exc: Exception) -> str:
     if isinstance(exc, _PUBLIC_DOMAIN_ERRORS):
         return str(exc)
     return "Analysis failed due to an internal error."
-from app import database, embedder
+from app import database, embedder, parser
 from app.parser import parse_file
 from app.graph import build_graph, rank_files
 from app.utils import clone_repo, walk_source_files, hash_file
@@ -35,6 +36,53 @@ from datetime import datetime, timezone
 ACTIVE_STATUSES = {"PENDING", "CLONING", "PARSING", "INDEXING"}
 VALID_STATUSES = ACTIVE_STATUSES | {"READY", "FAILED"}
 STALE_JOB_MINUTES = 15
+_active_embeddings: set[tuple[str, int]] = set()
+_embedding_lock = threading.Lock()
+
+
+def _run_embeddings_safely(repo_id: int, db_path: Path, job_key: tuple[str, int]) -> None:
+    bg_conn = None
+    try:
+        bg_conn = database.get_connection(db_path=db_path)
+        embedder.embed_symbols(bg_conn, repo_id)
+    except Exception:
+        if bg_conn is not None:
+            bg_conn.rollback()
+        logger.exception("Background embedding generation failed for repo %s", repo_id)
+        if bg_conn is not None:
+            try:
+                bg_conn.execute(
+                    """UPDATE repos
+                       SET error_message = ?, updated_at = datetime('now')
+                       WHERE id = ? AND status = 'READY'""",
+                    ("Embeddings skipped due to an internal error.", repo_id),
+                )
+                bg_conn.commit()
+            except Exception:
+                logger.exception("Failed to record embedding warning for repo %s", repo_id)
+    finally:
+        if bg_conn is not None:
+            bg_conn.close()
+        with _embedding_lock:
+            _active_embeddings.discard(job_key)
+
+
+def start_background_embeddings(repo_id: int) -> threading.Thread | None:
+    db_path = database.DB_PATH
+    job_key = (str(db_path.resolve()), repo_id)
+    with _embedding_lock:
+        if job_key in _active_embeddings:
+            return None
+        _active_embeddings.add(job_key)
+
+    thread = threading.Thread(
+        target=_run_embeddings_safely,
+        args=(repo_id, db_path, job_key),
+        name=f"repolens-embed-{repo_id}",
+        daemon=True,
+    )
+    thread.start()
+    return thread
 
 def validate_github_url(url: str) -> str:
     url = url.strip().rstrip("/")
@@ -333,8 +381,6 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
 
         set_repo_status(repo_id, "PARSING", progress=35, conn=conn)
         source_files = walk_source_files(clone_path)
-        if not source_files:
-            raise EmptyRepoError("No supported source files (Python, JavaScript, Java) found in this repo.")
         current_paths = {str(p.relative_to(clone_path)) for p,_ in source_files}
         cursor.execute("SELECT id, path FROM files WHERE repo_id = ?", (repo_id,))
         stale_files = []
@@ -352,6 +398,9 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
         if stale_files:
             conn.commit()
 
+        if not source_files:
+            raise EmptyRepoError("No supported source files (Python, JavaScript, Java) found in this repo.")
+
         processed = 0
         skipped = 0
 
@@ -362,12 +411,16 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
             new_hash = hash_file(file_path, root=clone_path)
 
             cursor.execute(
-                "SELECT id, file_hash FROM files WHERE repo_id = ? AND path = ?",
+                "SELECT id, file_hash, parser_version FROM files WHERE repo_id = ? AND path = ?",
                 (repo_id, rel_path),
             )
             existing = cursor.fetchone()
 
-            if existing and existing["file_hash"] == new_hash:
+            if (
+                existing
+                and existing["file_hash"] == new_hash
+                and existing["parser_version"] == parser.PARSER_VERSION
+            ):
                 skipped += 1
                 continue
 
@@ -384,8 +437,8 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
             if existing:
                 file_id = existing["id"]
                 cursor.execute(
-                    "UPDATE files SET file_hash = ? WHERE id = ?",
-                    (new_hash, file_id),
+                    "UPDATE files SET file_hash = ?, parser_version = ? WHERE id = ?",
+                    (new_hash, parser.PARSER_VERSION, file_id),
                 )
                 cursor.execute("DELETE FROM symbols WHERE file_id = ?", (file_id,))
                 cursor.execute("DELETE FROM call_edges WHERE file_id = ?", (file_id,))
@@ -395,8 +448,8 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
                 )
             else:
                 cursor.execute(
-                    "INSERT INTO files (repo_id, path, language, file_hash) VALUES (?, ?, ?, ?)",
-                    (repo_id, rel_path, language, new_hash),
+                    "INSERT INTO files (repo_id, path, language, file_hash, parser_version) VALUES (?, ?, ?, ?, ?)",
+                    (repo_id, rel_path, language, new_hash, parser.PARSER_VERSION),
                 )
                 file_id = cursor.lastrowid
             
@@ -431,31 +484,19 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
                 set_repo_status(repo_id, "PARSING", progress=cur_progress, files_processed=processed + skipped, conn=conn)
 
         total_files = processed + skipped
-        set_repo_status(repo_id, "INDEXING", progress=85, files_processed=total_files, conn=conn)
+        if total_files == 0:
+            raise EmptyRepoError("No parseable source files (Python, JavaScript, Java) found in this repo.")
 
-        def _on_embed_progress(done: int, total: int) -> None:
-            pct = 85 + int((done / max(1, total)) * 14)
-            set_repo_status(repo_id, "INDEXING", progress=min(99, pct), files_processed=total_files, conn=conn)
-
-        embedding_warning: str | None = None
-        try:
-            embedder.embed_symbols(conn, repo_id, on_progress=_on_embed_progress)
-        except Exception as e:
-            conn.rollback()
-            logger.exception("Embedding generation failed for repo %s", repo_id)
-            embedding_warning = "Embeddings skipped due to an internal error."
-
-        msg = f"Done. {processed} files parsed, {skipped} unchanged (skipped)."
-        if embedding_warning:
-            msg = f"{msg} ({embedding_warning})"
+        msg = f"Done. {processed} files parsed, {skipped} unchanged (skipped). Embeddings running in background."
         set_repo_status(
             repo_id,
             "READY",
             progress=100,
-            error_message=embedding_warning,
+            error_message=None,
             files_processed=total_files,
             conn=conn,
         )
+        start_background_embeddings(repo_id)
 
         return {
             "repo_id": repo_id,
@@ -467,7 +508,14 @@ def analyze_repo(url: str, repo_id: int | None = None) -> dict:
     except Exception as e:
         conn.rollback()
         logger.exception("Repository analysis failed for repo %s", repo_id)
-        set_repo_status(repo_id, "FAILED", progress=0, error_message=_public_error_message(e), conn=conn)
+        set_repo_status(
+            repo_id,
+            "FAILED",
+            progress=0,
+            error_message=_public_error_message(e),
+            files_processed=0 if isinstance(e, EmptyRepoError) else None,
+            conn=conn,
+        )
         raise
     finally:
         conn.close()
